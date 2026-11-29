@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb: installs dev dependencies from package-lock.json.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+echo "node $(node -v), npm $(npm -v)"
+start=$SECONDS
+npm ci --no-audit --no-fund
+echo "dependencies ready in $((SECONDS - start))s"
