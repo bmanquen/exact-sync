@@ -38,20 +38,46 @@ So an Exact app with its own REST API has nothing to install for offline writes.
 
 ## Design
 
-Client (the library's core):
+The full design is in the PRD
+(https://ampcode.com/artifacts/exact-sync-prd-e3b89147-d2cc-410c-9874-f507adfbc7f8). Two
+principles decide close calls: excellent developer experience, and a small library that fits
+beside the rest of an app's stack.
 
-- One outbox table: `seq, id, code, kind, payload` (JSON). `kind` names the change and doubles as
-  its version.
-- `enqueue(change)`, `pending()`, `flush()`: oldest first, up to 100 per request. Delete a change
-  when the server applied or refused it; keep it and stop at no network, 5xx, 401, or `retry`.
-- A `seen` table of the server's last answers, and a helper that returns them with pending changes
-  applied on top.
-- Wipe on sign-out, and migrations for the outbox table on the device.
-- IDs made on the device (UUIDs), so new items need no ID swap.
+Shared definitions, imported by the app and the server:
+
+- `defineChange(kind, version, { payload, optimistic, apply })`: one typed definition per kind of
+  change. `optimistic` says how the screen shows it now; `apply` is the app's own server code.
+  The library has no merge rules: how changes combine is the app's logic in `apply`.
+- `defineQuery(name, { params, fetch })`: a read, still the app's own REST GET.
+- A new version carries `from: { 1: (v1) => v2 }`, so the server upgrades older changes. A
+  version the server doesn't know yet waits with `retry`, and nothing is lost.
+
+Client (`exact-sync/client`), called from the app's sources:
+
+- `createSync({ db, url, kinds, headers })`, then `enqueue`, `flush`, `pending`, `load`, `view`
+  and `wipe`. `remember`/`view` by key are the low-level layer under `load`.
+- One outbox on the device, sent oldest first, up to 100 per request. A change is deleted once
+  the server applies or refuses it. A stuck change never gives up: it waits at the head of the
+  line with exponential backoff, kept as a `retryAt` in the outbox because the library has no
+  timer of its own.
+- Change IDs are UUIDs made on the device, so new items need no ID swap. Each change remembers
+  its user, and `flush` sends only the signed-in user's changes. A 401 keeps everything and waits
+  for a new token.
+- A `seen` table holds the server's last answers, and `view` returns them with waiting changes on
+  top. Sign-out wipes the outbox and `seen`. The library migrates its own tables on the device.
 
 Protocol: `POST /changes` with `{ changes: [{ id, kind, ... }] }` answers
 `{ results: [{ id, ok, error?, retry? }] }`, in order, stopping at the first `retry`.
 
-Server helper: apply a change once by its ID, recording the ID with its effect in one batch.
-SQLite/libSQL first, Postgres later. Each kind has its own merge rule (add up deltas; latest
-typed count wins by server arrival; same name means same item, with an alias).
+Server helper (`exact-sync/server`): `changesHandler({ db, kinds, user })` is the whole route. It
+applies each change once by its ID, recording the ID in the same transaction as `apply`, in the
+order the device made them. It reaches the database through a small adapter (`transaction`,
+`run`, `get`), and 0.x ships SQLite/libSQL only. It creates its own tables, or with
+`migrate: false` the app runs the SQL from `npx exact-sync migrations`.
+
+Testing (`exact-sync/testing`): the real client and server in one process, with a fake network
+(off, lost replies, duplicates) and restarts. `checkKinds()` fails when a kind's `optimistic` and
+`apply` disagree.
+
+Releases: 0.x on npm once Co-op Inventory runs on the library. 1.0 once the API is stable and
+there are adapters beyond SQLite.
