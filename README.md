@@ -55,10 +55,3 @@ Protocol: `POST /changes` with `{ changes: [{ id, kind, ... }] }` answers
 Server helper: apply a change once by its ID, recording the ID with its effect in one batch.
 SQLite/libSQL first, Postgres later. Each kind has its own merge rule (add up deltas; latest
 typed count wins by server arrival; same name means same item, with an alias).
-
-## Before publishing
-
-- Run it in Co-op Inventory for at least two kinds of change, including typed counts, on real
-  phones.
-- Ask Expo whether Snapback will serve existing REST backends, so this doesn't duplicate it.
-- Fault tests: lost replies, duplicates, restarts mid-transaction, an older server.
