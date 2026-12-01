@@ -21,6 +21,9 @@ As of expo/exact `d1a1247d5` (Nov 2026):
   repository and it replaces your backend.
 - Third-party engines (PowerSync, Turso Sync, Zero, LiveStore) need an SDK that keeps timers,
   sockets or storage between answers, which an Exact data module can't run.
+- TanStack DB's `@tanstack/offline-transactions` runs only with workarounds (tested 2026-12-01).
+  Even then its retry timers never fire, its defaults silently fall back to online-only, and it
+  has no server side.
 
 So an Exact app with its own REST API has nothing to install for offline writes. That's the gap.
 
