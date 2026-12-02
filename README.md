@@ -49,7 +49,9 @@ beside the rest of an app's stack.
 Shared definitions, imported by the app and the server:
 
 - `defineChange(kind, version, { payload, optimistic, apply })`: one typed definition per kind of
-  change. `optimistic` says how the screen shows it now; `apply` is the app's own server code.
+  change. `optimistic` says how the screen shows it now, as a function of the change that lists
+  the queries it alters: `optimistic: (c) => [on(stock, { storeId: c.storeId }, (rows) => ...)]`,
+  with `rows` typed from the query's `fetch`. `apply` is the app's own server code.
   The library has no merge rules: how changes combine is the app's logic in `apply`.
 - `defineQuery(name, { params, fetch })`: a read, still the app's own REST GET.
 - A new version carries `from: { 1: (v1) => v2 }`, so the server upgrades older changes. A

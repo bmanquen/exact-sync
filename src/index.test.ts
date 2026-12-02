@@ -1,0 +1,90 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { defineChange, defineQuery, on, type StandardSchemaV1 } from './index.ts'
+
+// A hand-written Standard Schema, the same shape Zod, Valibot and ArkType expose.
+const schema = <T>(check: (v: any) => boolean): StandardSchemaV1<T> => ({
+  '~standard': { version: 1, vendor: 'test', validate: (v) => (check(v) ? { value: v as T } : { issues: [{ message: 'invalid' }] }) },
+})
+
+type Stock = { itemId: string; qty: number }
+const stock = defineQuery('stock', {
+  params: schema<{ storeId: string }>((v) => typeof v?.storeId === 'string'),
+  fetch: async ({ storeId }) => [{ itemId: `${storeId}-1`, qty: 1 }] as Stock[],
+})
+
+const adjust = defineChange('stock.adjust', 1, {
+  payload: schema<{ storeId: string; itemId: string; delta: number }>(() => true),
+  optimistic: (c) => [
+    on(stock, { storeId: c.storeId }, (rows) => rows.map((s) => (s.itemId === c.itemId ? { ...s, qty: s.qty + c.delta } : s))),
+  ],
+  apply: (tx, c) => tx.run('UPDATE stock SET qty = qty + ? WHERE id = ?', [c.delta, c.itemId]),
+})
+
+test('the constructor makes a change named kind@version', () => {
+  const c = adjust({ storeId: 's', itemId: 'i', delta: 2 })
+  assert.deepEqual(c, { kind: 'stock.adjust@1', payload: { storeId: 's', itemId: 'i', delta: 2 } })
+  const wire: 'stock.adjust@1' = c.kind
+  assert.equal(wire, 'stock.adjust@1')
+  assert.equal(adjust.kind, 'stock.adjust')
+  assert.equal(adjust.version, 1)
+})
+
+test('optimistic runs against rows from the query', async () => {
+  const [o] = adjust.optimistic({ storeId: 's', itemId: 's-1', delta: 3 })
+  assert.equal(o!.query, stock)
+  assert.deepEqual(o!.params, { storeId: 's' })
+  assert.deepEqual(o!.update(await stock.fetch({ storeId: 's' })), [{ itemId: 's-1', qty: 4 }])
+  assert.deepEqual(defineChange('n', 1, { payload: stock.params, apply: () => {} }).optimistic({ storeId: 's' }), [])
+})
+
+test('a missing from step throws and names the version', () => {
+  const payload = schema<{ n: number }>(() => true)
+  const apply = async () => {}
+  assert.throws(
+    () => defineChange('count', 3, { payload, apply, from: { 1: (v: any) => v } }),
+    /count@3: from\[2\] is missing, so version 2 changes/,
+  )
+  assert.throws(() => defineChange('count', 2, { payload, apply }), /count@2: from\[1\] is missing/)
+  const ok = defineChange('count', 3, { payload, apply, from: { 1: (v) => v, 2: (v) => ({ n: v.n }) } })
+  assert.deepEqual(ok.from[2]!({ n: 1, old: true }), { n: 1 })
+})
+
+test('bad kind names and versions throw', () => {
+  const def = { payload: schema<{}>(() => true), apply: async () => {} }
+  assert.throws(() => defineChange('a@b', 1, def), /can't contain "@"/)
+  assert.throws(() => defineChange('a', 0, def), /a@0: version must be/)
+  assert.throws(() => defineChange('a', 1.5, def), /version must be/)
+})
+
+// Type tests: checked by `npm run typecheck`, never run.
+function typeTests() {
+  // A renamed payload field fails tsc in the constructor, in optimistic and in apply.
+  // @ts-expect-error itemID is not itemId
+  adjust({ storeId: 's', itemID: 'i', delta: 1 })
+  defineChange('stock.adjust', 1, {
+    payload: schema<{ storeId: string; itemId: string; delta: number }>(() => true),
+    // @ts-expect-error c.item does not exist
+    optimistic: (c) => [on(stock, { storeId: c.storeId }, (rows) => rows.filter((s) => s.itemId !== c.item))],
+    // @ts-expect-error c.amount does not exist
+    apply: (tx, c) => tx.run('', [c.amount]),
+  })
+  // optimistic's rows are inferred from fetch: Stock[], so qty is a number and missing fields fail.
+  defineChange('x', 1, {
+    payload: schema<{ storeId: string }>(() => true),
+    optimistic: (c) => [
+      on(stock, { storeId: c.storeId }, (rows) => {
+        const qty: number = rows[0]!.qty
+        // @ts-expect-error Stock has no name
+        rows[0]!.name
+        return rows.map((s) => ({ ...s, qty }))
+      }),
+      // @ts-expect-error update must return Stock[]
+      on(stock, { storeId: c.storeId }, () => [{ wrong: true }]),
+      // @ts-expect-error params must match the query's params
+      on(stock, { store: c.storeId }, (rows) => rows),
+    ],
+    apply: async () => {},
+  })
+}
+void typeTests
