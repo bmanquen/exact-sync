@@ -118,3 +118,4 @@ export function defineChange<const Kind extends string, const Version extends nu
   const make = (payload: StandardSchemaV1.InferInput<S>) => ({ kind: name, payload })
   return Object.assign(make, { kind, version, payload: def.payload, optimistic: def.optimistic ?? (() => []), apply: def.apply, from })
 }
+export { refuse, Refusal } from './refuse.ts'
