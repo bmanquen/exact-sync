@@ -38,6 +38,26 @@ test('optimistic runs against rows from the query', async () => {
   assert.deepEqual(defineChange('n', 1, { payload: stock.params, apply: () => {} }).optimistic({ storeId: 's' }), [])
 })
 
+test('a get/rows query fetches with the client\'s URL and headers and checks the answer', async () => {
+  const lines = defineQuery('lines', {
+    params: schema<{ storeId: string }>(() => true),
+    get: ({ storeId }) => `/stores/${storeId}/stock`,
+    rows: schema<Stock[]>((v) => Array.isArray(v) && v.every((s) => typeof s?.qty === 'number')),
+  })
+  const seen: [string, HeadersInit | undefined][] = []
+  const answer = (body: unknown, status = 200): typeof fetch => async (url, init) => {
+    seen.push([String(url), init?.headers])
+    return Response.json(body, { status })
+  }
+  const ctx = (f: typeof fetch) => ({ url: 'https://api.test', headers: { authorization: 'Bearer t' }, fetch: f })
+
+  assert.deepEqual(await lines.fetch({ storeId: 's1' }, ctx(answer([{ itemId: 'a', qty: 2 }]))), [{ itemId: 'a', qty: 2 }])
+  assert.deepEqual(seen, [['https://api.test/stores/s1/stock', { authorization: 'Bearer t' }]])
+  await assert.rejects(lines.fetch({ storeId: 's1' }, ctx(answer([{ itemId: 'a', qty: 'two' }]))), /lines: the server's answer doesn't match rows: invalid/)
+  await assert.rejects(lines.fetch({ storeId: 's1' }, ctx(answer({}, 503))), (e: any) => e.status === 503)
+  await assert.rejects(lines.fetch({ storeId: 's1' }), /call it through the sync client/)
+})
+
 test('a missing from step throws and names the version', () => {
   const payload = schema<{ n: number }>(() => true)
   const apply = async () => {}
@@ -83,6 +103,17 @@ function typeTests() {
       on(stock, { storeId: c.storeId }, () => [{ wrong: true }]),
       // @ts-expect-error params must match the query's params
       on(stock, { store: c.storeId }, (rows) => rows),
+    ],
+    apply: async () => {},
+  })
+  // A get/rows query's rows are inferred from `rows`, so `on` checks updates against them.
+  const lines = defineQuery('lines', { params: stock.params, get: () => '/lines', rows: schema<Stock[]>(() => true) })
+  defineChange('y', 1, {
+    payload: schema<{ storeId: string }>(() => true),
+    optimistic: (c) => [
+      on(lines, { storeId: c.storeId }, (rows) => rows.map((s) => ({ ...s, qty: s.qty + 1 }))),
+      // @ts-expect-error update must return Stock[]
+      on(lines, { storeId: c.storeId }, () => [{ wrong: true }]),
     ],
     apply: async () => {},
   })

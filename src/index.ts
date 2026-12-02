@@ -25,18 +25,41 @@ export interface SyncTx {
   get<T>(sql: string, params?: unknown[]): Promise<T | undefined>
 }
 
+/** What the client hands a query's `fetch`: the server's base URL and the signed-in headers (D21, Q13). */
+export interface FetchContext {
+  url: string
+  headers: Record<string, string>
+  fetch: typeof globalThis.fetch
+}
+
 /** A read: the app's own REST GET, named and typed once (D13). */
 export interface Query<Params = any, Rows = any> {
   readonly name: string
   readonly params: StandardSchemaV1<unknown, Params>
-  readonly fetch: (params: Params) => Promise<Rows>
+  readonly fetch: (params: Params, ctx?: FetchContext) => Promise<Rows>
 }
 
+/** The simple form (D21): a GET path, and a schema the answer must match. The client adds the URL and headers. */
+export function defineQuery<S extends StandardSchemaV1, R extends StandardSchemaV1>(
+  name: string,
+  def: { params: S; get: (params: StandardSchemaV1.InferOutput<S>) => string; rows: R },
+): Query<StandardSchemaV1.InferOutput<S>, StandardSchemaV1.InferOutput<R>>
+/** The escape hatch: any read, written by the app. */
 export function defineQuery<S extends StandardSchemaV1, Rows>(
   name: string,
-  def: { params: S; fetch: (params: StandardSchemaV1.InferOutput<S>) => Promise<Rows> },
-): Query<StandardSchemaV1.InferOutput<S>, Rows> {
-  return { name, params: def.params, fetch: def.fetch }
+  def: { params: S; fetch: (params: StandardSchemaV1.InferOutput<S>, ctx?: FetchContext) => Promise<Rows> },
+): Query<StandardSchemaV1.InferOutput<S>, Rows>
+export function defineQuery(name: string, def: any): Query {
+  if (def.fetch) return { name, params: def.params, fetch: def.fetch }
+  const fetch = async (params: unknown, ctx?: FetchContext) => {
+    if (!ctx) throw new Error(`query ${name}: call it through the sync client, which knows the server's URL`)
+    const res = await ctx.fetch(ctx.url + def.get(params), { headers: ctx.headers })
+    if (!res.ok) throw Object.assign(new Error(`query ${name}: the server answered ${res.status}`), { status: res.status })
+    const checked = await def.rows['~standard'].validate(await res.json())
+    if (checked.issues) throw new Error(`query ${name}: the server's answer doesn't match rows: ${checked.issues[0].message}`)
+    return checked.value
+  }
+  return { name, params: def.params, fetch }
 }
 
 /** One saved answer a change alters on screen now, and how. */
