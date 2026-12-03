@@ -49,11 +49,13 @@ INSERT INTO sync_schema (id, version) VALUES (1, ${SCHEMA_VERSION})
 /**
  * Wraps a node:sqlite `DatabaseSync` or a libSQL `Client`. Transactions run one at a time per adapter,
  * since SQLite has one writer. For several processes on one file, give the client a busy timeout.
+ * libSQL `intMode` must be 'number' (the default) or 'bigint'; 'string' is not supported.
  */
 export function sqlite(client: NodeSqlite | Libsql): SyncDb {
   const begin = 'prepare' in client ? nodeTransaction(client) : libsqlTransaction(client);
   let queue: Promise<unknown> = Promise.resolve();
   // Marks code running inside one of this adapter's transactions; a flag would also reject concurrent requests.
+  // Work started inside `fn` that outlives it, such as a timer, also counts as nested.
   const inside = new AsyncLocalStorage<true>();
   const transaction = <T>(fn: (tx: SyncTx) => Promise<T>): Promise<T> => {
     // It would wait on the queue behind its own parent forever.
