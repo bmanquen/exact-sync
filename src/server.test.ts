@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { applyChanges, changesHandler, type SyncDb } from './server.ts'
-import { defineChange, refuse, type StandardSchemaV1, type SyncTx } from './index.ts'
+import { defineChange, refuse, Refusal, type StandardSchemaV1, type SyncTx } from './index.ts'
 
 // Stand-in adapter until #3's SQLite adapter lands: in-memory node:sqlite with the D20 tables.
 function memoryDb(): SyncDb & { sql: DatabaseSync } {
@@ -19,7 +19,7 @@ function memoryDb(): SyncDb & { sql: DatabaseSync } {
     async setup({ migrate }) {
       if (!migrate) throw new Error('run `npx exact-sync migrations`')
       sql.exec(`
-        CREATE TABLE IF NOT EXISTS sync_applied (change_id TEXT PRIMARY KEY, user_id TEXT, client_id TEXT, seq INTEGER, ok INTEGER, error TEXT, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS sync_applied (change_id TEXT, user_id TEXT, client_id TEXT, seq INTEGER, ok INTEGER, error TEXT, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (change_id, client_id, user_id));
         CREATE TABLE IF NOT EXISTS sync_clients (client_id TEXT, user_id TEXT, last_seq INTEGER, PRIMARY KEY (client_id, user_id));`)
     },
     async transaction(fn) {
@@ -252,4 +252,33 @@ test('an error from apply is a 500, even with a status, and the change waits', a
   const body = JSON.stringify({ v: 1, clientId: 'c1', changes: [{ id: 'x', seq: 1, userId: 'u1', kind: 'boom@1', payload: {} }] })
   await assert.rejects(post(new Request('http://x/changes', { method: 'POST', body })), /upstream failed/)
   assert.equal(db.sql.prepare('SELECT count(*) AS n FROM sync_applied').get()!.n, 0)
+})
+
+test('a change ID is only a resend on its own line: another user or install applies its own', async () => {
+  const { send, qty } = await setup()
+  await send([ch('x', 1, { by: -1 })]) // u1 on c1: refused, stock is 0
+  assert.deepEqual(await send([ch('x', 1, { itemId: 'b', by: 5 }, 'u2')], 'u2', 'c2'), { results: [{ id: 'x', ok: true }] })
+  assert.equal(qty('b'), 5, "u2's change ran; it didn't get u1's stored refusal")
+  assert.deepEqual(await send([ch('x', 1, { by: 2 })], 'u1', 'c3'), { results: [{ id: 'x', ok: true }] })
+  assert.equal(qty('a'), 2)
+})
+
+test('reusing a change ID at a new seq does not use up that seq', async () => {
+  const { send, qty } = await setup()
+  await send([ch('x', 1), ch('x', 2)])
+  assert.deepEqual(await send([ch('y', 2)]), { results: [{ id: 'y', ok: true }] })
+  assert.equal(qty('a'), 2)
+})
+
+test('a refusal from another copy of exact-sync is still a refusal', async () => {
+  const db = memoryDb()
+  await db.setup({ migrate: true })
+  const other = defineChange('other', 1, {
+    payload: anything<{}>(),
+    // What refuse() from a second installed copy throws: a different class with the same global brand.
+    apply: () => { throw Object.defineProperty(new Error('nope'), Symbol.for('exact-sync.refusal'), { value: true }) },
+  })
+  assert.deepEqual(await applyChanges({ v: 1, clientId: 'c1', changes: [{ id: 'x', seq: 1, userId: 'u1', kind: 'other@1', payload: {} }] }, { db, kinds: [other], user: 'u1' }),
+    { results: [{ id: 'x', ok: false, error: 'nope' }] })
+  assert.equal(new Error('plain') instanceof Refusal, false)
 })

@@ -92,9 +92,8 @@ async function applyOne(
       ))?.last_seq ?? 0
       if (seq > last + 1) return { id, ok: false, retry: true }
 
-      const stored = await tx.get<{ ok: number; error: string | null }>('SELECT ok, error FROM sync_applied WHERE change_id = ?', [id])
+      const stored = await tx.get<{ ok: number; error: string | null }>('SELECT ok, error FROM sync_applied WHERE change_id = ? AND client_id = ? AND user_id = ?', [id, clientId, user])
       if (stored) {
-        if (seq === last + 1) await moveSeq(tx)
         return stored.ok ? { id, ok: true } : { id, ok: false, error: stored.error ?? '' }
       }
       // The device reused a seq for a new change ID; applying it would break device order.
@@ -123,7 +122,7 @@ async function applyOne(
     // apply's writes rolled back; store the refusal and move last_seq on their own (D20).
     // A concurrent send of the same change may have stored its outcome meanwhile; that one stands.
     const stored = await db.transaction(async (tx) => {
-      const s = await tx.get<{ ok: number; error: string | null }>('SELECT ok, error FROM sync_applied WHERE change_id = ?', [id])
+      const s = await tx.get<{ ok: number; error: string | null }>('SELECT ok, error FROM sync_applied WHERE change_id = ? AND client_id = ? AND user_id = ?', [id, clientId, user])
       if (!s) await record(tx, e.message)
       return s
     })
