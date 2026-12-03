@@ -73,7 +73,7 @@ Client (`exact-sync/client`), called from the app's sources:
 - A `seen` table holds the server's last answers, and `view` returns them with waiting changes on
   top. Sign-out wipes the outbox and `seen`. The library migrates its own tables on the device.
 
-Protocol: `POST /changes` with `{ v: 1, clientId, changes: [{ id, seq, kind, ... }] }` answers
+Protocol: `POST /changes` with `{ v: 1, clientId, changes: [{ id, seq, userId, kind, payload }] }` answers
 `{ results: [{ id, ok, error?, retry? }] }`, in order, stopping at the first `retry`. `clientId` is
 one UUID per install and `seq` counts each user's line on it, so the server checks device order:
 a resend gets the outcome stored the first time (refusals included), and a gap or an unknown `v`

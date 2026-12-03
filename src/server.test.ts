@@ -19,7 +19,7 @@ function memoryDb(): SyncDb & { sql: DatabaseSync } {
     async setup({ migrate }) {
       if (!migrate) throw new Error('run `npx exact-sync migrations`')
       sql.exec(`
-        CREATE TABLE IF NOT EXISTS sync_applied (change_id TEXT PRIMARY KEY, user_id TEXT, client_id TEXT, seq INTEGER, ok INTEGER, error TEXT, applied_at INTEGER);
+        CREATE TABLE IF NOT EXISTS sync_applied (change_id TEXT PRIMARY KEY, user_id TEXT, client_id TEXT, seq INTEGER, ok INTEGER, error TEXT, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS sync_clients (client_id TEXT, user_id TEXT, last_seq INTEGER, PRIMARY KEY (client_id, user_id));`)
     },
     async transaction(fn) {
@@ -60,8 +60,9 @@ async function setup() {
   const qty = (id: string) => (db.sql.prepare('SELECT qty FROM stock WHERE id = ?').get(id) as { qty: number }).qty
   return { db, send, qty }
 }
-const ch = (id: string, seq: number, extra: object = {}, userId = 'u1') =>
-  ({ id, seq, userId, kind: 'stock.adjust@2', itemId: 'a', by: 1, ...extra })
+// A change on the wire: the envelope, with the kind's payload nested (D20).
+const ch = (id: string, seq: number, { kind = 'stock.adjust@2', ...payload }: Record<string, unknown> = {}, userId = 'u1') =>
+  ({ id, seq, userId, kind, payload: { itemId: 'a', by: 1, ...payload } })
 
 test('a duplicate in one batch and across batches applies once', async () => {
   const { send, qty } = await setup()
@@ -190,4 +191,65 @@ test('changesHandler cors: off by default, preflight, headers on errors, origin 
   r = await req(list, { headers: { Origin: 'https://evil.example' } })
   assert.equal(r.headers.get('access-control-allow-origin'), null)
   assert.equal(r.headers.get('vary'), 'Origin')
+})
+
+test('a payload field may be named like the envelope: id, seq, kind, userId', async () => {
+  const db = memoryDb()
+  await db.setup({ migrate: true })
+  const add = defineChange('stock.add', 1, {
+    payload: anything<{ id: string; seq: number; kind: string; userId: string }>(),
+    apply: (tx, c) => tx.run('INSERT INTO stock VALUES (?, ?)', [`${c.id}/${c.kind}/${c.userId}`, c.seq]),
+  })
+  const payload = { id: 'new-item', seq: 7, kind: 'beans', userId: 'u9' }
+  assert.deepEqual(await applyChanges({ v: 1, clientId: 'c1', changes: [{ id: 'x', seq: 1, userId: 'u1', kind: 'stock.add@1', payload }] }, { db, kinds: [add], user: 'u1' }),
+    { results: [{ id: 'x', ok: true }] })
+  assert.deepEqual({ ...db.sql.prepare("SELECT * FROM stock WHERE qty = 7").get() }, { id: 'new-item/beans/u9', qty: 7 })
+  assert.match(String((db.sql.prepare("SELECT applied_at FROM sync_applied").get() as any).applied_at), /^\d{4}-\d\d-\d\d /)
+})
+
+// Runs `between` once, after the next transaction that throws, as another request would between A's two transactions.
+function interleave(db: SyncDb, between: () => Promise<unknown>) {
+  const transaction = db.transaction.bind(db)
+  let next: typeof between | undefined = between
+  db.transaction = async (fn) => {
+    try {
+      return await transaction(fn)
+    } catch (e) {
+      const run = next
+      next = undefined
+      await run?.()
+      throw e
+    }
+  }
+}
+
+test('a refusal recorded after later changes never moves last_seq back', async () => {
+  const { db, send } = await setup()
+  // A refuses x at seq 1. Before A records it, B (same install, diverged outbox) applies z1 and z2 at seq 1 and 2.
+  interleave(db, () => send([ch('z1', 1), ch('z2', 2)]))
+  assert.deepEqual(await send([ch('x', 1, { itemId: 'gone' })]), { results: [{ id: 'x', ok: false, error: 'item removed' }] })
+  assert.deepEqual(await send([ch('z3', 3)]), { results: [{ id: 'z3', ok: true }] }, 'last_seq is still 2, so seq 3 is not a gap')
+})
+
+test('a concurrent send that applied the change wins over a late refusal', async () => {
+  const { db, send, qty } = await setup()
+  // A's x is refused (no item c yet). Before A records it, c is added and B's send of the same x applies it.
+  interleave(db, async () => {
+    db.sql.exec("INSERT INTO stock VALUES ('c', 0)")
+    assert.deepEqual(await send([ch('x', 1, { itemId: 'c' })]), { results: [{ id: 'x', ok: true }] })
+  })
+  assert.deepEqual(await send([ch('x', 1, { itemId: 'c' })]), { results: [{ id: 'x', ok: true }] })
+  assert.equal(qty('c'), 1)
+})
+
+test('an error from apply is a 500, even with a status, and the change waits', async () => {
+  const db = memoryDb()
+  const boom = defineChange('boom', 1, {
+    payload: anything<{}>(),
+    apply: () => { throw Object.assign(new Error('upstream failed'), { status: 403 }) },
+  })
+  const post = changesHandler({ db, kinds: [boom], user: async () => 'u1' })
+  const body = JSON.stringify({ v: 1, clientId: 'c1', changes: [{ id: 'x', seq: 1, userId: 'u1', kind: 'boom@1', payload: {} }] })
+  await assert.rejects(post(new Request('http://x/changes', { method: 'POST', body })), /upstream failed/)
+  assert.equal(db.sql.prepare('SELECT count(*) AS n FROM sync_applied').get()!.n, 0)
 })

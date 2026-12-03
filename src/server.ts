@@ -21,8 +21,16 @@ interface Options {
   kinds: readonly ChangeDef<string, number, any>[]
 }
 
-/** Thrown by `applyChanges` for an answer to the whole batch; `changesHandler` turns it into that response. */
-const fail = (status: number, message: string) => Object.assign(new Error(message), { status })
+/** Thrown by `applyChanges` for an answer to the whole batch; `changesHandler` turns it into that response.
+ * A class, not any error with a `status`: an error from the app's `apply` must stay a 500 (D12). */
+class HttpError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+const fail = (status: number, message: string) => new HttpError(status, message)
 
 /**
  * Applies a `POST /changes` body for a signed-in `user` and returns what to answer:
@@ -60,17 +68,18 @@ async function applyOne(
   byName: Map<string, ChangeDef<string, number, any>>,
   clientId: string,
   user: string,
-  { id, seq, kind, userId, ...payload }: { id: string; seq: number; kind: string; userId: string },
+  { id, seq, kind, payload }: { id: string; seq: number; kind: string; payload?: unknown },
 ): Promise<ChangeResult> {
+  // Never down: a refusal is recorded in its own transaction, after later changes may have moved it on.
   const moveSeq = (tx: SyncTx) =>
     tx.run(
-      'INSERT INTO sync_clients (client_id, user_id, last_seq) VALUES (?, ?, ?) ON CONFLICT (client_id, user_id) DO UPDATE SET last_seq = excluded.last_seq',
+      'INSERT INTO sync_clients (client_id, user_id, last_seq) VALUES (?, ?, ?) ON CONFLICT (client_id, user_id) DO UPDATE SET last_seq = MAX(sync_clients.last_seq, excluded.last_seq)',
       [clientId, user, seq],
     )
   const record = async (tx: SyncTx, error: string | null) => {
     await tx.run(
-      'INSERT INTO sync_applied (change_id, user_id, client_id, seq, ok, error, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [id, user, clientId, seq, error === null ? 1 : 0, error, Date.now()],
+      'INSERT INTO sync_applied (change_id, user_id, client_id, seq, ok, error) VALUES (?, ?, ?, ?, ?, ?)',
+      [id, user, clientId, seq, error === null ? 1 : 0, error],
     )
     await moveSeq(tx)
   }
@@ -112,7 +121,13 @@ async function applyOne(
   } catch (e) {
     if (!(e instanceof Refusal)) throw e
     // apply's writes rolled back; store the refusal and move last_seq on their own (D20).
-    await db.transaction((tx) => record(tx, e.message))
+    // A concurrent send of the same change may have stored its outcome meanwhile; that one stands.
+    const stored = await db.transaction(async (tx) => {
+      const s = await tx.get<{ ok: number; error: string | null }>('SELECT ok, error FROM sync_applied WHERE change_id = ?', [id])
+      if (!s) await record(tx, e.message)
+      return s
+    })
+    if (stored) return stored.ok ? { id, ok: true } : { id, ok: false, error: stored.error ?? '' }
     return { id, ok: false, error: e.message }
   }
 }
@@ -137,7 +152,7 @@ export function changesHandler({ db, kinds, user, migrate = true, cors }: Option
     try {
       return Response.json(await applyChanges(body, { db, kinds, user: userId }))
     } catch (e) {
-      if (e instanceof Error && 'status' in e) return Response.json({ error: e.message }, { status: e.status as number })
+      if (e instanceof HttpError) return Response.json({ error: e.message }, { status: e.status })
       throw e
     }
   }
