@@ -36,7 +36,7 @@ export interface FetchContext {
 export interface Query<Params = any, Rows = any> {
   readonly name: string
   readonly params: StandardSchemaV1<unknown, Params>
-  readonly fetch: (params: Params, ctx?: FetchContext) => Promise<Rows>
+  readonly fetch: (params: Params, ctx: FetchContext) => Promise<Rows>
 }
 
 /** The simple form (D21): a GET path, and a schema the answer must match. The client adds the URL and headers. */
@@ -53,10 +53,14 @@ export function defineQuery(name: string, def: any): Query {
   if (def.fetch) return { name, params: def.params, fetch: def.fetch }
   const fetch = async (params: unknown, ctx?: FetchContext) => {
     if (!ctx) throw new Error(`query ${name}: call it through the sync client, which knows the server's URL`)
-    const res = await ctx.fetch(ctx.url + def.get(params), { headers: ctx.headers })
+    // Trim and join, not new URL(path, base), which would drop a base path like /api.
+    const res = await ctx.fetch(`${ctx.url.replace(/\/+$/, '')}/${def.get(params).replace(/^\/+/, '')}`, { headers: ctx.headers })
     if (!res.ok) throw Object.assign(new Error(`query ${name}: the server answered ${res.status}`), { status: res.status })
-    const checked = await def.rows['~standard'].validate(await res.json())
-    if (checked.issues) throw new Error(`query ${name}: the server's answer doesn't match rows: ${checked.issues[0].message}`)
+    const body = await res.json().catch(() => {
+      throw Object.assign(new Error(`query ${name}: the server answered ${res.status} but not JSON`), { status: res.status })
+    })
+    const checked = await def.rows['~standard'].validate(body)
+    if (checked.issues) throw new Error(`query ${name}: the server's answer doesn't match rows: ${checked.issues[0]?.message ?? 'invalid'}`)
     return checked.value
   }
   return { name, params: def.params, fetch }

@@ -34,7 +34,7 @@ test('optimistic runs against rows from the query', async () => {
   const [o] = adjust.optimistic({ storeId: 's', itemId: 's-1', delta: 3 })
   assert.equal(o!.query, stock)
   assert.deepEqual(o!.params, { storeId: 's' })
-  assert.deepEqual(o!.update(await stock.fetch({ storeId: 's' })), [{ itemId: 's-1', qty: 4 }])
+  assert.deepEqual(o!.update(await stock.fetch({ storeId: 's' }, { url: '', headers: {}, fetch })), [{ itemId: 's-1', qty: 4 }])
   assert.deepEqual(defineChange('n', 1, { payload: stock.params, apply: () => {} }).optimistic({ storeId: 's' }), [])
 })
 
@@ -55,7 +55,21 @@ test('a get/rows query fetches with the client\'s URL and headers and checks the
   assert.deepEqual(seen, [['https://api.test/stores/s1/stock', { authorization: 'Bearer t' }]])
   await assert.rejects(lines.fetch({ storeId: 's1' }, ctx(answer([{ itemId: 'a', qty: 'two' }]))), /lines: the server's answer doesn't match rows: invalid/)
   await assert.rejects(lines.fetch({ storeId: 's1' }, ctx(answer({}, 503))), (e: any) => e.status === 503)
+  // @ts-expect-error the context is required; a call without it also fails at runtime
   await assert.rejects(lines.fetch({ storeId: 's1' }), /call it through the sync client/)
+
+  // URL joining keeps a base path and tolerates either slash convention.
+  seen.length = 0
+  const any = defineQuery('any', { params: schema<{ path: string }>(() => true), get: ({ path }) => path, rows: schema<unknown>(() => true) })
+  for (const [url, path] of [['https://coop.test/api', '/x'], ['https://coop.test/api/', '/x'], ['https://coop.test/api', 'x']])
+    await any.fetch({ path }, { url, headers: {}, fetch: answer([]) })
+  assert.deepEqual(seen.map(([u]) => u), Array(3).fill('https://coop.test/api/x'))
+
+  // A 200 that isn't JSON (a captive portal) and a validator with an empty issues list both name the query.
+  const html: typeof fetch = async () => new Response('<html>', { status: 200 })
+  await assert.rejects(any.fetch({ path: '/x' }, { url: 'https://a.test', headers: {}, fetch: html }), /any: the server answered 200 but not JSON/)
+  const empty = defineQuery('empty', { params: stock.params, get: () => '/x', rows: { '~standard': { version: 1, vendor: 'test', validate: () => ({ issues: [] }) } } })
+  await assert.rejects(empty.fetch({ storeId: 's' }, { url: 'https://a.test', headers: {}, fetch: answer([]) }), /empty: the server's answer doesn't match rows: invalid/)
 })
 
 test('a missing from step throws and names the version', () => {
