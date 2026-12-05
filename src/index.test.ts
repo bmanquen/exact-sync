@@ -4,13 +4,14 @@ import { defineChange, defineQuery, on, type StandardSchemaV1 } from './index.ts
 
 // A hand-written Standard Schema, the same shape Zod, Valibot and ArkType expose.
 const schema = <T>(check: (v: any) => boolean): StandardSchemaV1<T> => ({
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- a test schema whose check stands in for real validation of T
   '~standard': { version: 1, vendor: 'test', validate: (v) => (check(v) ? { value: v as T } : { issues: [{ message: 'invalid' }] }) },
 })
 
 type Stock = { itemId: string; qty: number }
 const stock = defineQuery('stock', {
   params: schema<{ storeId: string }>((v) => typeof v?.storeId === 'string'),
-  fetch: async ({ storeId }) => [{ itemId: `${storeId}-1`, qty: 1 }] as Stock[],
+  fetch: async ({ storeId }) => [{ itemId: `${storeId}-1`, qty: 1 }] satisfies Stock[],
 })
 
 const adjust = defineChange('stock.adjust', 1, {
@@ -110,7 +111,7 @@ function typeTests() {
       on(stock, { storeId: c.storeId }, (rows) => {
         const qty: number = rows[0]!.qty
         // @ts-expect-error Stock has no name
-        rows[0]!.name
+        void rows[0]!.name
         return rows.map((s) => ({ ...s, qty }))
       }),
       // @ts-expect-error update must return Stock[]

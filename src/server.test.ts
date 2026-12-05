@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { applyChanges, changesHandler, type SyncDb } from './server.ts'
 import { defineChange, refuse, Refusal, type StandardSchemaV1, type SyncTx } from './index.ts'
 
@@ -11,8 +11,9 @@ function memoryDb(): SyncDb & { sql: DatabaseSync } {
     CREATE TABLE stock (id TEXT PRIMARY KEY, qty INTEGER NOT NULL);
     INSERT INTO stock VALUES ('a', 0), ('b', 0);`)
   const tx: SyncTx = {
-    async run(q, p = []) { sql.prepare(q).run(...(p as any[])) },
-    async get(q, p = []) { return sql.prepare(q).get(...(p as any[])) as any },
+    async run(q, p: SQLInputValue[] = []) { sql.prepare(q).run(...p) },
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SyncTx.get<T> hands the untyped row to the caller as the T it asked for
+    async get(q, p: SQLInputValue[] = []) { return sql.prepare(q).get(...p) as any },
   }
   return {
     sql,
@@ -36,6 +37,7 @@ function memoryDb(): SyncDb & { sql: DatabaseSync } {
   }
 }
 
+// oxlint-disable-next-line typescript/consistent-type-assertions -- a test schema that accepts any value as T
 const anything = <T>(): StandardSchemaV1<T> => ({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: value as T }) } })
 let applied = 0
 // v2 renamed `delta` to `by`; v1 changes are upgraded with `from`.
@@ -57,7 +59,7 @@ async function setup() {
   applied = 0
   const send = (changes: object[], user: string | null = 'u1', clientId = 'c1') =>
     applyChanges({ v: 1, clientId, changes }, { db, kinds: [adjust], user })
-  const qty = (id: string) => (db.sql.prepare('SELECT qty FROM stock WHERE id = ?').get(id) as { qty: number }).qty
+  const qty = (id: string) => Number(db.sql.prepare('SELECT qty FROM stock WHERE id = ?').get(id)?.qty)
   return { db, send, qty }
 }
 // A change on the wire: the envelope, with the kind's payload nested (D20).
@@ -204,7 +206,7 @@ test('a payload field may be named like the envelope: id, seq, kind, userId', as
   assert.deepEqual(await applyChanges({ v: 1, clientId: 'c1', changes: [{ id: 'x', seq: 1, userId: 'u1', kind: 'stock.add@1', payload }] }, { db, kinds: [add], user: 'u1' }),
     { results: [{ id: 'x', ok: true }] })
   assert.deepEqual({ ...db.sql.prepare("SELECT * FROM stock WHERE qty = 7").get() }, { id: 'new-item/beans/u9', qty: 7 })
-  assert.match(String((db.sql.prepare("SELECT applied_at FROM sync_applied").get() as any).applied_at), /^\d{4}-\d\d-\d\d /)
+  assert.match(String(db.sql.prepare("SELECT applied_at FROM sync_applied").get()?.applied_at), /^\d{4}-\d\d-\d\d /)
 })
 
 // Runs `between` once, after the next transaction that throws, as another request would between A's two transactions.

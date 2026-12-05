@@ -18,6 +18,8 @@ jobs:
         run: npm audit signatures
       - name: Typecheck
         run: npm run typecheck
+      - name: Lint
+        run: npm run lint
       - name: Tests
         run: npm test
       - name: Build

@@ -56,7 +56,7 @@ async function migrate(db: Database) {
 
 // Exact's codes for "no database here", e.g. an agent host or a platform without SQLite.
 function explain(error: unknown) {
-  const code = (error as { code?: unknown } | null)?.code
+  const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
   if (code !== 'agent' && code !== 'unsupported') return error
   return Object.assign(new Error(`exact-sync: there is no device database here (storage error "${code}"), so changes can't be saved`, { cause: error }), { code })
 }

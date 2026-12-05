@@ -20,7 +20,7 @@ export function nodeStorage(dir: string) {
             const stmt = db.prepare(sql)
             stmt.setReadBigInts(true)
             stmt.setReturnArrays(true)
-            return { columns: stmt.columns().map((c) => c.name), rows: stmt.all(...params) as unknown as Params[] }
+            return { columns: stmt.columns().map((c) => c.name), rows: stmt.all(...params).map((row) => Object.values(row)) }
           },
           async transaction(commands: { sql: string; params?: Params }[]) {
             db.exec('BEGIN')

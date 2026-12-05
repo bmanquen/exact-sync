@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { defineChange, refuse, type StandardSchemaV1 } from '../index.ts'
 import { createTestSync } from './index.ts'
 
+// oxlint-disable-next-line typescript/consistent-type-assertions -- a test schema that accepts any value as T
 const anything = <T>(): StandardSchemaV1<T> => ({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: value as T }) } })
 const adjust = defineChange('stock.adjust', 1, {
   payload: anything<{ itemId: string; delta: number }>(),
@@ -18,7 +19,7 @@ function setup(t: { after(fn: () => void): void }, options: { user?: string } = 
   t.after(() => s.close())
   return s
 }
-const qty = (s: ReturnType<typeof setup>) => (s.server.db.prepare("SELECT qty FROM stock WHERE id = 'milk'").get() as { qty: number }).qty
+const qty = (s: ReturnType<typeof setup>) => Number(s.server.db.prepare("SELECT qty FROM stock WHERE id = 'milk'").get()?.qty)
 
 test('PRD example: offline taps, restart, lost reply, counted once', async (t) => {
   const s = setup(t)
