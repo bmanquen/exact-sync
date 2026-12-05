@@ -47,7 +47,8 @@ function route(db: SyncDb, options: { migrate?: boolean } = {}) {
     const body = { v: 1, clientId, changes: changes.map(({ id, seq, by = 1 }) => ({ id, seq, userId: user, kind: 'counter.add@1', payload: { by } })) };
     const res = await handler(new Request('http://x/changes', { method: 'POST', headers: { 'x-user': user }, body: JSON.stringify(body) }));
     assert.equal(res.status, 200);
-    return (await res.json()).results;
+    const { results }: { results: unknown[] } = await res.json();
+    return results;
   };
 }
 
