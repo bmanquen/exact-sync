@@ -87,7 +87,8 @@ export function createSync({ storage, db: path, url, headers, user, fetch }: Syn
         throw error
       }
       if (!res.ok) return
-      const { results } = (await res.json()) as { results: { id: string; retry?: boolean }[] }
+      // A whole-batch { retry: true } (unknown v) has no results and keeps everything.
+      const { results = [] } = (await res.json()) as { results?: { id: string; retry?: boolean }[] }
       const done: string[] = []
       for (const r of results) {
         if (r.retry) break

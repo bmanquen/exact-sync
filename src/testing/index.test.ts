@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { defineChange, type StandardSchemaV1 } from '../index.ts'
+import { defineChange, refuse, type StandardSchemaV1 } from '../index.ts'
 import { createTestSync } from './index.ts'
 
 const anything = <T>(): StandardSchemaV1<T> => ({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: value as T }) } })
 const adjust = defineChange('stock.adjust', 1, {
   payload: anything<{ itemId: string; delta: number }>(),
-  apply: (tx, c) => tx.run('UPDATE stock SET qty = qty + ? WHERE id = ?', [c.delta, c.itemId]),
+  apply: async (tx, c) => {
+    if (c.itemId === 'gone') throw refuse('item removed')
+    await tx.run('UPDATE stock SET qty = qty + ? WHERE id = ?', [c.delta, c.itemId])
+  },
 })
 
 function setup(t: { after(fn: () => void): void }, options: { user?: string } = {}) {
@@ -79,4 +82,23 @@ test("another user's changes wait for them; signed out gets 401 and keeps everyt
   s.signIn('sam')
   await s.client.flush()
   assert.equal(qty(s), 11)
+})
+
+test('a refused change leaves the outbox and the line moves on', async (t) => {
+  const s = setup(t)
+  await s.client.enqueue(adjust({ itemId: 'gone', delta: 1 }))
+  await s.client.enqueue(adjust({ itemId: 'milk', delta: 4 }))
+  await s.client.flush()
+  assert.equal(qty(s), 4)
+  assert.deepEqual(await s.client.pending(), [])
+})
+
+test("the app's routes answer through the fake network, which can go off", async (t) => {
+  const s = createTestSync({ kinds: [adjust], routes: { '/stock': (_req, { db }) => Response.json(db.prepare("SELECT qty FROM stock WHERE id = 'milk'").get()) } })
+  s.server.db.exec("CREATE TABLE stock (id TEXT PRIMARY KEY, qty INTEGER); INSERT INTO stock VALUES ('milk', 7)")
+  t.after(() => s.close())
+  assert.deepEqual(await (await s.fetch('/stock')).json(), { qty: 7 })
+  assert.equal((await s.fetch('/nope')).status, 404)
+  s.network.off()
+  await assert.rejects(s.fetch('/stock'), { name: 'FetchError', kind: 'Network' })
 })

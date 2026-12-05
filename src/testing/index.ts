@@ -7,6 +7,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { changesHandler, createSync, nodeStorage, sqlite, type ChangeDef, type Query, type SyncClient } from './deps.ts'
 
+// `db` is the connection changesHandler uses, so a write made while a change's `apply` awaits joins that
+// change's transaction and rolls back with it.
 export type Route = (req: Request, server: { db: DatabaseSync }) => Response | Promise<Response>
 
 export interface TestSyncOptions {
@@ -38,7 +40,7 @@ export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: T
   const fetchFor = (sentBy: number) => (async (input: string | URL | Request, init?: RequestInit) => {
     if (net.ms) await sleep(net.ms)
     if (!net.online) throw offline()
-    const req = new Request(new URL(String(input), 'http://exact-sync.test'), init)
+    const req = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), 'http://exact-sync.test'), init)
     const path = new URL(req.url).pathname
     const route: Route | undefined = path === '/changes' ? (r) => handler(r) : routes[path]
     if (!route) return new Response('Not found', { status: 404 })
@@ -74,6 +76,10 @@ export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: T
       return client
     },
     server: { db, handler },
+    /** The fake network's fetch, for reaching `routes` (and `/changes`) as the device does now. */
+    get fetch() {
+      return fetchFor(generation)
+    },
     network: {
       on: () => void (net.online = true),
       off: () => void (net.online = false),
@@ -91,7 +97,9 @@ export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: T
       generation++
       client = start()
     },
-    close() {
+    async close() {
+      // changesHandler starts its table setup when created; let it run before the database closes.
+      await new Promise(setImmediate)
       db.close()
       rmSync(dir, { recursive: true, force: true })
     },
