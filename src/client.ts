@@ -200,7 +200,9 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
                 clientId,
                 changes: rows.map(([id, seq, kind, payload]) => ({ id, seq: Number(seq), userId: s.user, kind, payload: JSON.parse(payload as string) })),
               }),
-            })
+              // Exact's own deadline: it rejects as FetchError Timeout, and other fetches ignore it.
+              exactTimeout: 30_000,
+            } as RequestInit)
           } catch (error) {
             const kind = fetchKind(error)
             // No network costs the server nothing, so it doesn't grow the wait (D11).

@@ -316,3 +316,13 @@ test('overlapping flushes run one at a time: the line is posted once and both ca
   assert.deepEqual([a.length, b.length], [1, 0])
   assert.equal(qty(), 1)
 })
+
+test("the flush request carries Exact's 30 s deadline, so a server that never answers ends as a Timeout", async (t) => {
+  const s = setup(t)
+  const inits: any[] = []
+  const send = (async (_url: string, init: any) => (inits.push(init), Response.json({ results: [] }))) as typeof fetch
+  const client = createSync({ storage: s.storage, db: 'app:/data/sync.db', url: '/api', kinds: [adjust], session: () => ({ user: 'alex', headers: {} }), fetch: send })
+  await client.enqueue(adjust({ itemId: 'a', delta: 1 }))
+  await client.flush()
+  assert.equal(inits[0].exactTimeout, 30_000)
+})
