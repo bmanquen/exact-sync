@@ -264,15 +264,18 @@ test('a 401 keeps everything and waits for a token, not a timer; Retry-After and
   assert.equal(sent.length, 2, 'a 401 sets no retryAt')
   assert.deepEqual(await s.client.waiting(), { count: 1, error: 'token expired', stuckSince: null })
 
-  serve(() => new Response(null, { status: 503, headers: { 'retry-after': '30' } }))
+  serve(() => new Response(null, { status: 503, headers: { 'retry-after': new Date(T0 + 45_000).toUTCString() } }))
   await s.client.flush()
+  assert.equal((await s.client.pending())[0].retryAt, T0 + 45_000)
+  serve(() => new Response(null, { status: 503, headers: { 'retry-after': '30' } }))
+  await s.client.flush({ now: true })
   assert.equal((await s.client.pending())[0].retryAt, T0 + 30_000)
 
   t.mock.timers.setTime(T0 + 30_000)
   serve(() => Promise.reject(Object.assign(new Error('slow'), { name: 'FetchError', kind: 'Timeout' })))
   await s.client.flush()
   const [head] = await s.client.pending()
-  assert.deepEqual([head.retryAt, head.lastError, head.stuckSince], [T0 + 30_000 + 4000, 'timed out', T0])
+  assert.deepEqual([head.retryAt, head.lastError, head.stuckSince], [T0 + 30_000 + 8000, 'timed out', T0])
 })
 
 test('more than 100 changes go in batches of 100, oldest first', async (t) => {
