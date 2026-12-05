@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./server/sqlite": "./src/server/sqlite.ts"
+    "./server/sqlite": "./src/server/sqlite.ts",
+    "./testing": "./src/testing/index.ts"
   },
   "engines": { "node": ">=26" },
   "bin": {
