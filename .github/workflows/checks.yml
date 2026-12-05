@@ -30,3 +30,21 @@ jobs:
             for (const [k, v] of Object.entries(p.exports)) { accessSync(v.types); await import('exact-sync' + k.slice(1)) }
           "
           node "$(node -p "require('./package.json').bin['exact-sync']")" migrations > /dev/null
+      - name: An app typechecks against the built types
+        run: |
+          cat > consumer.ts <<'EOF'
+          import { refuse } from 'exact-sync'
+          import { changesHandler } from 'exact-sync/server'
+          import { sqlite } from 'exact-sync/server/sqlite'
+          import { createTestSync } from 'exact-sync/testing'
+          // Each line errors as it should, unless that entry's types resolved to `any`.
+          // @ts-expect-error
+          export const a: number = refuse
+          // @ts-expect-error
+          export const b: number = changesHandler
+          // @ts-expect-error
+          export const c: number = sqlite
+          // @ts-expect-error
+          export const d: number = createTestSync
+          EOF
+          npx tsc --ignoreConfig --noEmit --strict --module esnext --moduleResolution bundler --types node consumer.ts
