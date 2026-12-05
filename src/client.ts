@@ -64,14 +64,16 @@ const PARKED = Number.MAX_SAFE_INTEGER
 // D11: 2s doubling to 5 min, ±20% jitter so phones don't retry in step.
 const backoff = (attempts: number) => Math.min(2000 * 2 ** (attempts - 1), 300_000) * (0.8 + 0.4 * Math.random())
 const num = (v: unknown) => (v === null ? null : Number(v))
+// For values the library doesn't control (server answers, thrown errors): read their fields as unknown.
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 
 // Exact's fetch throws a FetchError with kind Network (no connection) or Timeout.
-const fetchKind = (error: unknown) => ((error as Error | null)?.name === 'FetchError' ? (error as { kind?: string }).kind : undefined)
+const fetchKind = (error: unknown) => (isObject(error) && error.name === 'FetchError' && typeof error.kind === 'string' ? error.kind : undefined)
 
 // What a failed answer says: the server's `{ error }`, or the status.
 async function describe(res: Response) {
-  const body = (await res.json().catch(() => null)) as { error?: unknown } | null
-  return typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
+  const body: unknown = await res.json().catch(() => null)
+  return isObject(body) && typeof body.error === 'string' ? body.error : `HTTP ${res.status}`
 }
 // Retry-After in seconds or as an HTTP date, in ms from now.
 function retryAfter(res: Response, now: number) {
@@ -94,7 +96,7 @@ async function migrate(db: Database) {
 
 // Exact's codes for "no database here", e.g. an agent host or a platform without SQLite.
 function explain(error: unknown) {
-  const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+  const code = isObject(error) ? error.code : undefined
   if (code !== 'agent' && code !== 'unsupported') return error
   return Object.assign(new Error(`exact-sync: there is no device database here (storage error "${code}"), so changes can't be saved`, { cause: error }), { code })
 }
@@ -129,14 +131,14 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
     use(async (db) =>
       (await db.query('SELECT id, user_id, seq, kind, payload, retry_at, stuck_since, last_error FROM outbox ORDER BY user_id, seq')).rows.map(
         ([id, userId, seq, kind, payload, retryAt, stuckSince, lastError]) => ({
-          id: id as string,
-          userId: userId as string,
+          id: String(id),
+          userId: String(userId),
           seq: Number(seq),
-          kind: kind as string,
-          payload: JSON.parse(payload as string),
+          kind: String(kind),
+          payload: JSON.parse(String(payload)),
           retryAt: num(retryAt),
           stuckSince: num(stuckSince),
-          lastError: lastError as string | null,
+          lastError: lastError === null ? null : String(lastError),
         }),
       ),
     )
@@ -183,11 +185,12 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
         const answered: Result[] = []
         for (;;) {
           const [clientId, rows] = await use(async (db) => [
-            (await db.query("SELECT value FROM meta WHERE key = 'clientId'")).rows[0][0] as string,
+            String((await db.query("SELECT value FROM meta WHERE key = 'clientId'")).rows[0][0]),
             (await db.query('SELECT id, seq, kind, payload, retry_at, attempts FROM outbox WHERE user_id = ? ORDER BY seq LIMIT ?', [s.user, BATCH])).rows,
           ])
           if (!rows.length) return answered
-          const [headId, , , , retryAt, attempts] = rows[0] as [string, ...unknown[]]
+          const [head, , , , retryAt, attempts] = rows[0]
+          const headId = String(head)
           if (!now && retryAt !== null && Number(retryAt) > Date.now()) return answered
 
           let res: Response
@@ -198,7 +201,7 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
               body: JSON.stringify({
                 v: 1,
                 clientId,
-                changes: rows.map(([id, seq, kind, payload]) => ({ id, seq: Number(seq), userId: s.user, kind, payload: JSON.parse(payload as string) })),
+                changes: rows.map(([id, seq, kind, payload]) => ({ id, seq: Number(seq), userId: s.user, kind, payload: JSON.parse(String(payload)) })),
               }),
               // Exact's own deadline: it rejects as FetchError Timeout, and other fetches ignore it.
               exactTimeout: 30_000,
@@ -226,24 +229,27 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
             return answered
           }
 
-          const body = (await res.json().catch(() => null)) as { results?: unknown; retry?: unknown } | null
-          const results = Array.isArray(body?.results) ? (body.results as { id?: unknown; ok?: unknown; error?: unknown; retry?: unknown }[]) : []
+          const body: unknown = await res.json().catch(() => null)
+          const answer = isObject(body) ? body : {}
+          const results: unknown[] = Array.isArray(answer.results) ? answer.results : []
           // In request order, up to the first `retry`; anything that doesn't line up is kept.
           const done: Result[] = []
-          for (const [i, r] of results.entries()) {
-            const id = rows[i]?.[0] as string
-            if (r?.id !== id) break
+          for (const [i, row] of rows.entries()) {
+            const r = results[i]
+            const id = String(row[0])
+            if (!isObject(r) || r.id !== id) break
             if (r.ok === true) done.push({ id, ok: true })
             else if (r.ok === false && typeof r.error === 'string') done.push({ id, ok: false, error: r.error })
             else break
           }
           answered.push(...done)
           const commands: Command[] = done.map(({ id }) => ({ sql: 'DELETE FROM outbox WHERE id = ?', params: [id] }))
-          const stuck = rows[done.length] as [string, ...unknown[]] | undefined
+          const stuck = rows.at(done.length)
           if (stuck) {
+            const r = results[done.length]
             // A whole-batch `{ retry: true }` means the server doesn't know `v` yet (D20).
-            const error = body?.retry === true ? "the server doesn't know this request version yet" : results[done.length]?.retry ? "the server can't apply this change yet" : 'unexpected answer from the server'
-            commands.push(fail(stuck[0], Number(stuck[5]), error))
+            const error = answer.retry === true ? "the server doesn't know this request version yet" : isObject(r) && r.retry ? "the server can't apply this change yet" : 'unexpected answer from the server'
+            commands.push(fail(String(stuck[0]), Number(stuck[5]), error))
           }
           await use((db) => db.transaction(commands))
           if (stuck || rows.length < BATCH) return answered
