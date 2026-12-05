@@ -28,7 +28,7 @@ export interface SyncOptions {
   /** Reads the sign-in from the store the source call got (D16), e.g. `() => appSession(store)`. */
   session: () => Session | Promise<Session>
   /** Tests only: a fake network. */
-  fetch?: typeof globalThis.fetch
+  fetch?: (url: string, init: RequestInit & { exactTimeout?: number }) => Promise<Response>
 }
 
 // Each step runs once, in order, in one transaction with the version bump. Append; never edit a shipped step.
@@ -202,7 +202,7 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
               }),
               // Exact's own deadline: it rejects as FetchError Timeout, and other fetches ignore it.
               exactTimeout: 30_000,
-            } as RequestInit)
+            })
           } catch (error) {
             const kind = fetchKind(error)
             // No network costs the server nothing, so it doesn't grow the wait (D11).
