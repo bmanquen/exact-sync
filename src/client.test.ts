@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { createSync, type Session, type Storage } from './client.ts'
 import { defineChange, type StandardSchemaV1 } from './index.ts'
+import { createTestSync } from './testing/index.ts'
 import { nodeStorage } from './testing/storage.ts'
 
 const ints: StandardSchemaV1<{ itemId: string; delta: number }> = {
@@ -123,17 +124,18 @@ test('a close that fails after a committed enqueue still reports it saved', asyn
 test('an old outbox schema is upgraded in place, keeping its rows and seq', async (t) => {
   const s = setup(t)
   await s.client().enqueue(adjust({ itemId: 'a', delta: 1 }))
-  // Turn the file back into schema 1: the outbox before retry_at, attempts and last_error.
+  // Turn the file back into schema 1: the outbox before retry_at, attempts, last_error and stuck_since.
   const db = new DatabaseSync(join(s.dir, 'data/sync.db'))
   db.exec(`ALTER TABLE outbox DROP COLUMN retry_at; ALTER TABLE outbox DROP COLUMN attempts; ALTER TABLE outbox DROP COLUMN last_error;
+    ALTER TABLE outbox DROP COLUMN stuck_since;
     UPDATE meta SET value = '1' WHERE key = 'schema'`)
   db.close()
   await s.client().enqueue(adjust({ itemId: 'b', delta: 1 }))
-  assert.deepEqual(s.read('SELECT seq, attempts, retry_at, last_error FROM outbox ORDER BY seq'), [
-    { seq: 1, attempts: 0, retry_at: null, last_error: null },
-    { seq: 2, attempts: 0, retry_at: null, last_error: null },
+  assert.deepEqual(s.read('SELECT seq, attempts, retry_at, last_error, stuck_since FROM outbox ORDER BY seq'), [
+    { seq: 1, attempts: 0, retry_at: null, last_error: null, stuck_since: null },
+    { seq: 2, attempts: 0, retry_at: null, last_error: null, stuck_since: null },
   ])
-  assert.equal(s.read("SELECT value FROM meta WHERE key = 'schema'")[0].value, '2')
+  assert.equal(s.read("SELECT value FROM meta WHERE key = 'schema'")[0].value, '3')
 })
 
 test('storage codes agent and unsupported say there is no device database', async (t) => {
@@ -147,4 +149,167 @@ test('storage codes agent and unsupported say there is no device database', asyn
   await assert.rejects(s.client(broken).enqueue(adjust({ itemId: 'a', delta: 1 })), { message: 'disk full' })
   await s.client().enqueue(adjust({ itemId: 'a', delta: 1 }))
   assert.equal(outbox(s).length, 1)
+})
+
+// Flush (#5), through the harness: the real client and changesHandler over a fake network.
+const add = defineChange('stock.add', 1, {
+  payload: ints,
+  apply: (tx, c) => tx.run('UPDATE stock SET qty = qty + ? WHERE id = ?', [c.delta, c.itemId]),
+})
+type Answer = (req: Request) => Response | Promise<Response>
+
+function harness(t: TestContext) {
+  // `serve` stands in for the server; by default it is the real one. Every request body is kept.
+  const sent: any[] = []
+  let serve: Answer = (req) => s.server.handler(req)
+  const s = createTestSync({ kinds: [add], routes: { '/changes': async (req) => (sent.push(await req.clone().json()), serve(req)) } })
+  s.server.db.exec("CREATE TABLE stock (id TEXT PRIMARY KEY, qty INTEGER); INSERT INTO stock VALUES ('milk', 0)")
+  t.after(() => s.close())
+  t.mock.timers.enable({ apis: ['Date'], now: T0 })
+  t.mock.method(Math, 'random', () => 0.5) // no jitter
+  const qty = () => (s.server.db.prepare("SELECT qty FROM stock WHERE id = 'milk'").get() as { qty: number }).qty
+  return { s, sent, qty, serve: (answer: Answer | null) => void (serve = answer ?? ((req) => s.server.handler(req))) }
+}
+const T0 = 1_800_000_000_000
+const milk = (delta: number) => add({ itemId: 'milk', delta })
+
+test('a resend after a lost reply sends the same ids and seqs, and counts once', async (t) => {
+  const { s, sent, qty } = harness(t)
+  await s.client.enqueue(milk(1))
+  await s.client.enqueue(milk(2))
+  s.network.loseNextReply()
+  assert.deepEqual(await s.client.flush(), [], 'nothing heard back')
+  assert.equal((await s.client.pending()).length, 2)
+  assert.equal((await s.client.pending())[0].retryAt, null, 'no network does not back off')
+  const results = await s.client.flush()
+  assert.equal(results.length, 2)
+  assert.equal(qty(), 3)
+  assert.deepEqual(sent[1], sent[0])
+  assert.deepEqual(sent[0].changes.map((c: any) => [c.seq, c.userId, c.kind, c.payload]), [
+    [1, 'alex', 'stock.add@1', { itemId: 'milk', delta: 1 }],
+    [2, 'alex', 'stock.add@1', { itemId: 'milk', delta: 2 }],
+  ])
+})
+
+test('a stuck change holds the line with growing backoff until the server is fixed, then the wait resets', async (t) => {
+  const { s, sent, qty, serve } = harness(t)
+  serve(() => Response.json({ error: 'database down' }, { status: 500 }))
+  await s.client.enqueue(milk(1))
+  await s.client.enqueue(milk(2))
+  await s.client.flush()
+  let [head, next] = await s.client.pending()
+  assert.deepEqual([head.retryAt, head.stuckSince, head.lastError], [T0 + 2000, T0, 'database down'])
+  assert.deepEqual([next.retryAt, next.stuckSince], [null, null], 'only the head carries the wait')
+  assert.deepEqual(await s.client.waiting(), { count: 2, error: 'database down', stuckSince: T0 })
+
+  t.mock.timers.setTime(T0 + 1999)
+  await s.client.flush()
+  assert.equal(sent.length, 1, 'no request before retryAt')
+  t.mock.timers.setTime(T0 + 2000)
+  await s.client.flush()
+  assert.equal(sent.length, 2)
+  assert.equal((await s.client.pending())[0].retryAt, T0 + 2000 + 4000)
+  await s.client.flush({ now: true })
+  assert.equal(sent.length, 3, 'now skips the wait')
+  assert.equal((await s.client.pending())[0].retryAt, T0 + 2000 + 8000)
+
+  t.mock.timers.setTime(T0 + 60_000)
+  s.network.off()
+  await s.client.flush()
+  assert.equal((await s.client.pending())[0].retryAt, T0 + 10_000, 'offline does not grow the wait')
+  s.network.on()
+
+  serve(null)
+  await s.client.flush()
+  assert.equal(qty(), 3)
+  assert.deepEqual(await s.client.waiting(), { count: 0, error: null, stuckSince: null })
+
+  serve(() => new Response('bad gateway', { status: 502 }))
+  await s.client.enqueue(milk(4))
+  await s.client.flush()
+  ;[head] = await s.client.pending()
+  assert.deepEqual([head.retryAt, head.stuckSince, head.lastError], [T0 + 60_000 + 2000, T0 + 60_000, 'HTTP 502'])
+})
+
+test("an older server's whole-batch retry leaves the outbox untouched; a per-change retry stops the line there", async (t) => {
+  const { s, qty, serve } = harness(t)
+  for (const d of [1, 2, 3]) await s.client.enqueue(milk(d))
+  const before = await s.client.pending()
+  serve(() => Response.json({ retry: true }))
+  assert.deepEqual(await s.client.flush(), [])
+  const after = await s.client.pending()
+  assert.deepEqual(after.map(({ id, seq, payload }) => ({ id, seq, payload })), before.map(({ id, seq, payload }) => ({ id, seq, payload })))
+  assert.equal(after[0].retryAt, T0 + 2000)
+  assert.match(after[0].lastError!, /request version/)
+
+  // The first change goes through, the second can't be applied yet.
+  serve(async (req) => {
+    const { changes } = await req.json()
+    return Response.json({ results: [{ id: changes[0].id, ok: true }, { id: changes[1].id, ok: false, retry: true }] })
+  })
+  assert.deepEqual(await s.client.flush({ now: true }), [{ id: before[0].id, ok: true }])
+  const left = await s.client.pending()
+  assert.deepEqual(left.map((c) => c.seq), [2, 3])
+  assert.deepEqual([left[0].retryAt, left[0].stuckSince], [T0 + 2000, T0])
+  assert.match(left[0].lastError!, /can't apply/)
+  assert.equal(qty(), 0)
+})
+
+test('a 401 keeps everything and waits for a token, not a timer; Retry-After and timeouts back off', async (t) => {
+  const { s, sent, serve } = harness(t)
+  await s.client.enqueue(milk(1))
+  serve(() => Response.json({ error: 'token expired' }, { status: 401 }))
+  await s.client.flush()
+  await s.client.flush()
+  assert.equal(sent.length, 2, 'a 401 sets no retryAt')
+  assert.deepEqual(await s.client.waiting(), { count: 1, error: 'token expired', stuckSince: null })
+
+  serve(() => new Response(null, { status: 503, headers: { 'retry-after': '30' } }))
+  await s.client.flush()
+  assert.equal((await s.client.pending())[0].retryAt, T0 + 30_000)
+
+  t.mock.timers.setTime(T0 + 30_000)
+  serve(() => Promise.reject(Object.assign(new Error('slow'), { name: 'FetchError', kind: 'Timeout' })))
+  await s.client.flush()
+  const [head] = await s.client.pending()
+  assert.deepEqual([head.retryAt, head.lastError, head.stuckSince], [T0 + 30_000 + 4000, 'timed out', T0])
+})
+
+test('more than 100 changes go in batches of 100, oldest first', async (t) => {
+  const { s, sent, qty } = harness(t)
+  for (let i = 0; i < 101; i++) await s.client.enqueue(milk(1))
+  assert.equal((await s.client.flush()).length, 101)
+  assert.deepEqual(sent.map((b) => [b.changes[0].seq, b.changes.length]), [[1, 100], [101, 1]])
+  assert.equal(qty(), 101)
+})
+
+test('a 4xx that resending cannot fix waits for the launch or reconnect send; 429 backs off as usual', async (t) => {
+  const { s, sent, qty, serve } = harness(t)
+  await s.client.enqueue(milk(1))
+  serve(() => Response.json({ error: 'change belongs to another user' }, { status: 403 }))
+  await s.client.flush()
+  t.mock.timers.setTime(T0 + 365 * 24 * 3600_000)
+  await s.client.flush()
+  assert.equal(sent.length, 1, 'no plain flush resends it, however late')
+  assert.deepEqual(await s.client.waiting(), { count: 1, error: 'change belongs to another user', stuckSince: T0 })
+
+  serve(() => new Response(null, { status: 429 }))
+  await s.client.flush({ now: true })
+  assert.equal(sent.length, 2, 'the launch or reconnect send tries again')
+  assert.equal((await s.client.pending())[0].retryAt, T0 + 365 * 24 * 3600_000 + 4000)
+
+  serve(null)
+  await s.client.flush({ now: true })
+  assert.equal(qty(), 1)
+  assert.deepEqual(await s.client.waiting(), { count: 0, error: null, stuckSince: null })
+})
+
+test('overlapping flushes run one at a time: the line is posted once and both calls finish', async (t) => {
+  const { s, sent, qty } = harness(t)
+  await s.client.enqueue(milk(1))
+  s.network.delay(20)
+  const [a, b] = await Promise.all([s.client.flush(), s.client.flush({ now: true })])
+  assert.equal(sent.length, 1)
+  assert.deepEqual([a.length, b.length], [1, 0])
+  assert.equal(qty(), 1)
 })

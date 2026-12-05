@@ -1,5 +1,5 @@
-// exact-sync/client: the device side, called from the app's sources (D5). This part (#4) is the outbox,
-// enqueue, the install's clientId and each user's seq (D20). Sending is #5, reads #7, Exact sources #21.
+// exact-sync/client: the device side, called from the app's sources (D5): the outbox, enqueue, the
+// install's clientId and each user's seq (D20) (#4), and flush with backoff (#5). Reads are #7, Exact sources #21.
 import type { Change, ChangeDef, StandardSchemaV1 } from './index.ts'
 
 type SQLValue = null | bigint | number | string | Uint8Array
@@ -41,7 +41,45 @@ const migrations: ((clientId: string) => Command[])[] = [
   ],
   // Backoff and stuck changes (D11, D12).
   () => ['retry_at INTEGER', 'attempts INTEGER NOT NULL DEFAULT 0', 'last_error TEXT'].map((column) => ({ sql: `ALTER TABLE outbox ADD COLUMN ${column}` })),
+  // When the head of a line first failed, for "can't send since 9:00" (D12).
+  () => [{ sql: 'ALTER TABLE outbox ADD COLUMN stuck_since INTEGER' }],
 ]
+
+/** A change waiting on the device. Times are Unix ms; `stuckSince` is set once the server failed it. */
+export interface Waiting {
+  id: string
+  userId: string
+  seq: number
+  kind: string
+  payload: unknown
+  retryAt: number | null
+  stuckSince: number | null
+  lastError: string | null
+}
+export type Result = { id: string; ok: true } | { id: string; ok: false; error: string }
+
+const BATCH = 100
+// A retryAt no plain flush reaches: only `flush({ now: true })` sends it again.
+const PARKED = Number.MAX_SAFE_INTEGER
+// D11: 2s doubling to 5 min, ±20% jitter so phones don't retry in step.
+const backoff = (attempts: number) => Math.min(2000 * 2 ** (attempts - 1), 300_000) * (0.8 + 0.4 * Math.random())
+const num = (v: unknown) => (v === null ? null : Number(v))
+
+// Exact's fetch throws a FetchError with kind Network (no connection) or Timeout.
+const fetchKind = (error: unknown) => ((error as Error | null)?.name === 'FetchError' ? (error as { kind?: string }).kind : undefined)
+
+// What a failed answer says: the server's `{ error }`, or the status.
+async function describe(res: Response) {
+  const body = (await res.json().catch(() => null)) as { error?: unknown } | null
+  return typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
+}
+// Retry-After in seconds or as an HTTP date, in ms from now.
+function retryAfter(res: Response, now: number) {
+  const h = res.headers.get('retry-after')
+  if (!h) return undefined
+  const ms = /^\d+$/.test(h) ? Number(h) * 1000 : Date.parse(h) - now
+  return Number.isFinite(ms) ? Math.max(ms, 0) : undefined
+}
 
 async function migrate(db: Database) {
   await db.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
@@ -63,9 +101,10 @@ function explain(error: unknown) {
 
 // One queue per database file, shared by every client made for it: an open database locks its file (D6).
 const queues = new Map<string, Promise<unknown>>()
+const flushes = new Map<string, Promise<unknown>>()
 
 /** Cheap to make on every source call: it holds no connection, and clients on one file share a queue. */
-export function createSync({ storage, db: path, kinds, session }: SyncOptions) {
+export function createSync({ storage, db: path, url, kinds, session, fetch: send = globalThis.fetch }: SyncOptions) {
   const byName = new Map(kinds.map((def) => [`${def.kind}@${def.version}`, def]))
 
   const use = <T>(work: (db: Database) => Promise<T>): Promise<T> => {
@@ -85,6 +124,28 @@ export function createSync({ storage, db: path, kinds, session }: SyncOptions) {
     return run
   }
 
+  /** Every waiting change, other users' included (D16), each user's line oldest first. */
+  const pending = (): Promise<Waiting[]> =>
+    use(async (db) =>
+      (await db.query('SELECT id, user_id, seq, kind, payload, retry_at, stuck_since, last_error FROM outbox ORDER BY user_id, seq')).rows.map(
+        ([id, userId, seq, kind, payload, retryAt, stuckSince, lastError]) => ({
+          id: id as string,
+          userId: userId as string,
+          seq: Number(seq),
+          kind: kind as string,
+          payload: JSON.parse(payload as string),
+          retryAt: num(retryAt),
+          stuckSince: num(stuckSince),
+          lastError: lastError as string | null,
+        }),
+      ),
+    )
+
+  // The server failed the head of the line: wait before trying it again, longer each time (D11).
+  const fail = (id: string, attempts: number, error: string, wait = backoff(attempts + 1)): Command => ({
+    sql: 'UPDATE outbox SET attempts = attempts + 1, retry_at = ?, last_error = ?, stuck_since = COALESCE(stuck_since, ?) WHERE id = ?',
+    params: [Math.min(Math.round(Date.now() + wait), PARKED), error, Date.now(), id],
+  })
   return {
     /** Saves a change for the signed-in user with a device-made ID, and returns that ID. */
     async enqueue(change: Change): Promise<string> {
@@ -106,6 +167,97 @@ export function createSync({ storage, db: path, kinds, session }: SyncOptions) {
         ]),
       )
       return id
+    },
+
+    /**
+     * Sends the signed-in user's changes oldest first, up to 100 per request, and deletes the ones the
+     * server applied or refused. Stops, keeping the rest, on no network, a 401, a 5xx or `retry`. Before the
+     * head's `retryAt` it sends nothing, as the library has no timer; `now: true` skips that wait, for the
+     * launch and reconnect send. Returns what the server answered for each change it deleted.
+     */
+    flush({ now = false }: { now?: boolean } = {}): Promise<Result[]> {
+      // One flush at a time per file, so overlapping sends don't post the same line twice or count a failure twice.
+      const run = (flushes.get(path) ?? Promise.resolve()).then(async (): Promise<Result[]> => {
+        const s = await session()
+        if (!s) return []
+        const answered: Result[] = []
+        for (;;) {
+          const [clientId, rows] = await use(async (db) => [
+            (await db.query("SELECT value FROM meta WHERE key = 'clientId'")).rows[0][0] as string,
+            (await db.query('SELECT id, seq, kind, payload, retry_at, attempts FROM outbox WHERE user_id = ? ORDER BY seq LIMIT ?', [s.user, BATCH])).rows,
+          ])
+          if (!rows.length) return answered
+          const [headId, , , , retryAt, attempts] = rows[0] as [string, ...unknown[]]
+          if (!now && retryAt !== null && Number(retryAt) > Date.now()) return answered
+
+          let res: Response
+          try {
+            res = await send(`${url.replace(/\/+$/, '')}/changes`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', ...s.headers },
+              body: JSON.stringify({
+                v: 1,
+                clientId,
+                changes: rows.map(([id, seq, kind, payload]) => ({ id, seq: Number(seq), userId: s.user, kind, payload: JSON.parse(payload as string) })),
+              }),
+            })
+          } catch (error) {
+            const kind = fetchKind(error)
+            // No network costs the server nothing, so it doesn't grow the wait (D11).
+            if (kind === 'Network') return answered
+            if (kind !== 'Timeout') throw error
+            await use((db) => db.transaction([fail(headId, Number(attempts), 'timed out')]))
+            return answered
+          }
+          if (res.status === 401) {
+            // Waits for a new token, not a timer (D16).
+            const error = await describe(res)
+            await use((db) => db.execute('UPDATE outbox SET last_error = ? WHERE id = ?', [error, headId]))
+            return answered
+          }
+          if (!res.ok) {
+            // Resending can't change these until a fix ships, so they wait for the launch or reconnect send.
+            const parked = res.status < 500 && ![408, 425, 429].includes(res.status)
+            const wait = parked ? PARKED : retryAfter(res, Date.now())
+            const error = await describe(res)
+            await use((db) => db.transaction([fail(headId, Number(attempts), error, wait)]))
+            return answered
+          }
+
+          const body = (await res.json().catch(() => null)) as { results?: unknown; retry?: unknown } | null
+          const results = Array.isArray(body?.results) ? (body.results as { id?: unknown; ok?: unknown; error?: unknown; retry?: unknown }[]) : []
+          // In request order, up to the first `retry`; anything that doesn't line up is kept.
+          const done: Result[] = []
+          for (const [i, r] of results.entries()) {
+            const id = rows[i]?.[0] as string
+            if (r?.id !== id) break
+            if (r.ok === true) done.push({ id, ok: true })
+            else if (r.ok === false && typeof r.error === 'string') done.push({ id, ok: false, error: r.error })
+            else break
+          }
+          answered.push(...done)
+          const commands: Command[] = done.map(({ id }) => ({ sql: 'DELETE FROM outbox WHERE id = ?', params: [id] }))
+          const stuck = rows[done.length] as [string, ...unknown[]] | undefined
+          if (stuck) {
+            // A whole-batch `{ retry: true }` means the server doesn't know `v` yet (D20).
+            const error = body?.retry === true ? "the server doesn't know this request version yet" : results[done.length]?.retry ? "the server can't apply this change yet" : 'unexpected answer from the server'
+            commands.push(fail(stuck[0], Number(stuck[5]), error))
+          }
+          await use((db) => db.transaction(commands))
+          if (stuck || rows.length < BATCH) return answered
+        }
+      })
+      flushes.set(path, run.catch(() => {}))
+      return run
+    },
+
+    pending,
+
+    /** The signed-in user's line, for a notice like "3 waiting · can't send since 9:00" (D21, Q15). */
+    async waiting(): Promise<{ count: number; error: string | null; stuckSince: number | null }> {
+      const s = await session()
+      const line = s ? (await pending()).filter((c) => c.userId === s.user) : []
+      return { count: line.length, error: line[0]?.lastError ?? null, stuckSince: line[0]?.stuckSince ?? null }
     },
 
     /** Clears the outbox and every user's count, and starts a new clientId, so a fresh count never looks like a resend (D20). */
