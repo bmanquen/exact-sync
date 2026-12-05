@@ -21,6 +21,8 @@ export interface TestSyncOptions {
   routes?: Record<string, Route>
 }
 
+type Fetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>
+
 // What Exact's fetch throws with no network.
 const offline = () => Object.assign(new Error('Network unreachable'), { name: 'FetchError', kind: 'Network' })
 
@@ -38,7 +40,7 @@ export function createTestSync({ kinds, user = 'alex', routes = {} }: TestSyncOp
   const net = { online: true, ms: 0, lose: 0, duplicate: 0 }
 
   // Each client gets its own fetch, so requests from a client that has since restarted lose their reply.
-  const fetchFor = (sentBy: number) => (async (input: string | URL | Request, init?: RequestInit) => {
+  const fetchFor = (sentBy: number): Fetch => async (input, init) => {
     if (net.ms) await sleep(net.ms)
     if (!net.online) throw offline()
     const req = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), 'http://exact-sync.test'), init)
@@ -57,7 +59,7 @@ export function createTestSync({ kinds, user = 'alex', routes = {} }: TestSyncOp
     // The device restarted while this request was out: the server got it, but nobody hears the reply.
     if (sentBy !== generation) throw offline()
     return res
-  }) as typeof globalThis.fetch
+  }
 
   const start = (): SyncClient =>
     createSync({
