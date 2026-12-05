@@ -1,4 +1,4 @@
-// Stub of #4's storage shim: Exact's `storage.sqlite` over node:sqlite files in `dir`, with the same
+// The storage shim (#4): Exact's `storage.sqlite` over node:sqlite files in `dir`, with the same
 // Database shape (execute, query, transaction, close). INTEGER results come back as bigint, as in Exact.
 import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'

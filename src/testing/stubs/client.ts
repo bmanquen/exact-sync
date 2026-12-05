@@ -2,7 +2,7 @@
 // No backoff/retry_at, no seen/view/load, no wipe. `storage` and `fetch` are passed in, as the
 // real client must take them from the source that calls it.
 import type { Change } from '../../index.ts'
-import type { Storage } from './storage.ts'
+import type { Storage } from '../storage.ts'
 
 type Db = Awaited<ReturnType<Storage['sqlite']['open']>>
 

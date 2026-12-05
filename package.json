@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./client": { "types": "./dist/client.d.ts", "default": "./dist/client.js" },
     "./server": { "types": "./dist/server.d.ts", "default": "./dist/server.js" },
     "./server/sqlite": { "types": "./dist/server/sqlite.d.ts", "default": "./dist/server/sqlite.js" },
     "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.js" }
