@@ -34,12 +34,15 @@ jobs:
         run: |
           cat > consumer.ts <<'EOF'
           import { refuse } from 'exact-sync'
+          import { createSync } from 'exact-sync/client'
           import { changesHandler } from 'exact-sync/server'
           import { sqlite } from 'exact-sync/server/sqlite'
           import { createTestSync } from 'exact-sync/testing'
           // Each line errors as it should, unless that entry's types resolved to `any`.
           // @ts-expect-error
           export const a: number = refuse
+          // @ts-expect-error
+          export const e: number = createSync
           // @ts-expect-error
           export const b: number = changesHandler
           // @ts-expect-error

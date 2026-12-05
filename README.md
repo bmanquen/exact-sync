@@ -61,8 +61,9 @@ Shared definitions, imported by the app and the server:
 
 Client (`exact-sync/client`), called from the app's sources:
 
-- `createSync({ db, url, kinds, headers })`, then `enqueue`, `flush`, `pending`, `load`, `view`
-  and `wipe`. `remember`/`view` by key are the low-level layer under `load`.
+- `createSync({ storage, db, url, kinds, session })`, made on each source call with that call's
+  `storage` and `session: () => ({ user, headers }) | null`, then `enqueue`, `flush`, `pending`,
+  `load`, `view` and `wipe`. `remember`/`view` by key are the low-level layer under `load`.
 - One outbox on the device, sent oldest first, up to 100 per request. A change is deleted once
   the server applies or refuses it. A stuck change never gives up: it waits at the head of the
   line with exponential backoff, kept as a `retryAt` in the outbox because the library has no
