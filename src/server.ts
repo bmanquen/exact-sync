@@ -42,10 +42,10 @@ export async function applyChanges(
   { db, kinds, user }: Options & { user: string | null },
 ): Promise<{ results: ChangeResult[] } | { retry: true }> {
   if (user === null) throw fail(401, 'not signed in')
-  const b = body as { v?: unknown; clientId?: unknown; changes?: unknown }
-  if (typeof b !== 'object' || b === null || !('v' in b)) throw fail(400, 'expected { v, clientId, changes }')
-  if (b.v !== 1) return { retry: true }
-  const { clientId, changes } = b
+  if (typeof body !== 'object' || body === null || !('v' in body)) throw fail(400, 'expected { v, clientId, changes }')
+  if (body.v !== 1) return { retry: true }
+  const clientId = 'clientId' in body ? body.clientId : undefined
+  const changes = 'changes' in body ? body.changes : undefined
   if (typeof clientId !== 'string' || !clientId || !Array.isArray(changes)) throw fail(400, 'expected { v, clientId, changes }')
   for (const c of changes) {
     if (typeof c !== 'object' || c === null || typeof c.id !== 'string' || !Number.isSafeInteger(c.seq) || c.seq < 1 || typeof c.kind !== 'string')

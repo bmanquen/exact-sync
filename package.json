@@ -19,11 +19,13 @@
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
     "typecheck": "tsc",
+    "lint": "oxlint --deny-warnings --report-unused-disable-directives src",
     "test": "node --test"
   },
   "devDependencies": {
     "@libsql/client": "^0.18.0",
     "@types/node": "^26.6.6",
+    "oxlint": "^1.96.0",
     "typescript": "~7.0.2"
   }
 }

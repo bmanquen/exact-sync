@@ -97,6 +97,7 @@ function nodeTransaction(db: NodeSqlite) {
       db.prepare(sql).run(...args(params));
     },
     async get(sql, params) {
+      // oxlint-disable-next-line typescript/consistent-type-assertions -- SyncTx.get<T> hands the untyped row to the caller as the T it asked for
       return numbers(db.prepare(sql).get(...args(params))) as any;
     },
   };
@@ -124,6 +125,7 @@ function libsqlTransaction(client: Libsql) {
           await t.execute({ sql, args: params });
         },
         async get(sql, params = []) {
+          // oxlint-disable-next-line typescript/consistent-type-assertions -- SyncTx.get<T> hands the untyped row to the caller as the T it asked for
           return numbers((await t.execute({ sql, args: params })).rows[0]) as any;
         },
       });

@@ -28,7 +28,7 @@ function setup(t: { after(fn: () => void): void }) {
   const read = (sql: string) => {
     const db = new DatabaseSync(join(dir, 'data/sync.db'))
     try {
-      return db.prepare(sql).all().map((row) => ({ ...row })) as any[]
+      return db.prepare(sql).all().map((row) => ({ ...row }))
     } finally {
       db.close()
     }
@@ -36,7 +36,7 @@ function setup(t: { after(fn: () => void): void }) {
   return { dir, storage, client, read, signIn: (u: string | null) => void (user = u) }
 }
 const outbox = (s: ReturnType<typeof setup>) => s.read('SELECT user_id, seq, kind, payload FROM outbox ORDER BY user_id, seq')
-const clientId = (s: ReturnType<typeof setup>) => s.read("SELECT value FROM meta WHERE key = 'clientId'")[0].value as string
+const clientId = (s: ReturnType<typeof setup>) => String(s.read("SELECT value FROM meta WHERE key = 'clientId'")[0].value)
 
 test('an enqueue survives a restart, and seq keeps counting after deletes and restarts', async (t) => {
   const s = setup(t)

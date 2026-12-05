@@ -37,7 +37,7 @@ export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: T
   const net = { online: true, ms: 0, lose: 0, duplicate: 0 }
 
   // Each client gets its own fetch, so requests from a client that has since restarted lose their reply.
-  const fetchFor = (sentBy: number) => (async (input: string | URL | Request, init?: RequestInit) => {
+  const fetchFor = (sentBy: number): typeof globalThis.fetch => async (input: string | URL | Request, init?: RequestInit) => {
     if (net.ms) await sleep(net.ms)
     if (!net.online) throw offline()
     const req = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), 'http://exact-sync.test'), init)
@@ -56,7 +56,7 @@ export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: T
     // The device restarted while this request was out: the server got it, but nobody hears the reply.
     if (sentBy !== generation) throw offline()
     return res
-  }) as typeof globalThis.fetch
+  }
 
   const start = (): SyncClient =>
     createSync({

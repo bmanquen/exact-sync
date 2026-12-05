@@ -42,11 +42,11 @@ export function createSync({ storage, db: path, url, headers, user, fetch }: Syn
   const pending = () =>
     use(async (db) =>
       (await db.query('SELECT id, user_id, seq, kind, payload FROM outbox ORDER BY user_id, seq')).rows.map(([id, userId, seq, kind, payload]) => ({
-        id: id as string,
-        userId: userId as string,
+        id: String(id),
+        userId: String(userId),
         seq: Number(seq),
-        kind: kind as string,
-        payload: JSON.parse(payload as string),
+        kind: String(kind),
+        payload: JSON.parse(String(payload)),
       })),
     )
 
@@ -83,12 +83,12 @@ export function createSync({ storage, db: path, url, headers, user, fetch }: Syn
           body: JSON.stringify({ v: 1, clientId, changes: rows.map(({ id, seq, userId, kind, payload }) => ({ id, seq, userId, kind, payload })) }),
         })
       } catch (error) {
-        if ((error as Error).name === 'FetchError') return
+        if (error instanceof Error && error.name === 'FetchError') return
         throw error
       }
       if (!res.ok) return
       // A whole-batch { retry: true } (unknown v) has no results and keeps everything.
-      const { results = [] } = (await res.json()) as { results?: { id: string; retry?: boolean }[] }
+      const { results = [] }: { results?: { id: string; retry?: boolean }[] } = await res.json()
       const done: string[] = []
       for (const r of results) {
         if (r.retry) break

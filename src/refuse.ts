@@ -8,7 +8,7 @@ export class Refusal extends Error {
     Object.defineProperty(this, BRAND, { value: true })
   }
   static [Symbol.hasInstance](e: unknown): boolean {
-    return typeof e === 'object' && e !== null && (e as Record<symbol, unknown>)[BRAND] === true
+    return typeof e === 'object' && e !== null && BRAND in e && e[BRAND] === true
   }
 }
 

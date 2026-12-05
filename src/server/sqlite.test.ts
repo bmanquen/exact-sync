@@ -30,6 +30,7 @@ const clients = {
   },
 };
 
+// oxlint-disable-next-line typescript/consistent-type-assertions -- a test schema that accepts any value as T
 const anything = <T>(): StandardSchemaV1<T> => ({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: value as T }) } });
 const add = defineChange('counter.add', 1, {
   payload: anything<{ by: number }>(),
@@ -46,7 +47,8 @@ function route(db: SyncDb, options: { migrate?: boolean } = {}) {
     const body = { v: 1, clientId, changes: changes.map(({ id, seq, by = 1 }) => ({ id, seq, userId: user, kind: 'counter.add@1', payload: { by } })) };
     const res = await handler(new Request('http://x/changes', { method: 'POST', headers: { 'x-user': user }, body: JSON.stringify(body) }));
     assert.equal(res.status, 200);
-    return ((await res.json()) as { results: unknown[] }).results;
+    const { results }: { results: unknown[] } = await res.json();
+    return results;
   };
 }
 
@@ -175,5 +177,5 @@ test('migrations is idempotent and never lowers the schema version', () => {
   db.exec(migrations);
   db.exec('UPDATE sync_schema SET version = 99');
   db.exec(migrations);
-  assert.equal((db.prepare('SELECT version FROM sync_schema').get() as { version: number }).version, 99);
+  assert.equal(Number(db.prepare('SELECT version FROM sync_schema').get()?.version), 99);
 });
