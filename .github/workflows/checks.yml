@@ -20,3 +20,13 @@ jobs:
         run: npm run typecheck
       - name: Tests
         run: npm test
+      - name: Build
+        run: npm run build
+      - name: Every export and the CLI load from the build
+        run: |
+          node --input-type=module -e "
+            import p from './package.json' with { type: 'json' }
+            import { accessSync } from 'node:fs'
+            for (const [k, v] of Object.entries(p.exports)) { accessSync(v.types); await import('exact-sync' + k.slice(1)) }
+          "
+          node "$(node -p "require('./package.json').bin['exact-sync']")" migrations > /dev/null

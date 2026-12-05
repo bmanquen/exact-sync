@@ -4,15 +4,18 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./server/sqlite": "./src/server/sqlite.ts",
-    "./testing": "./src/testing/index.ts"
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./server": { "types": "./dist/server.d.ts", "default": "./dist/server.js" },
+    "./server/sqlite": { "types": "./dist/server/sqlite.d.ts", "default": "./dist/server/sqlite.js" },
+    "./testing": { "types": "./dist/testing/index.d.ts", "default": "./dist/testing/index.js" }
   },
+  "files": ["dist"],
   "engines": { "node": ">=26" },
   "bin": {
-    "exact-sync": "./src/cli.ts"
+    "exact-sync": "./dist/cli.js"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc",
     "test": "node --test"
   },
