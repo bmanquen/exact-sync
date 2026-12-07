@@ -1,6 +1,7 @@
 // exact-sync/client: the device side, called from the app's sources (D5): the outbox, enqueue, the
 // install's clientId and each user's seq (D20) (#4), and flush with backoff (#5). Reads are #7, Exact sources #21.
-import type { Change, ChangeDef, StandardSchemaV1 } from './index.ts'
+import { isObject } from './guards.ts'
+import type { Change, KindDef, StandardSchemaV1 } from './index.ts'
 
 type SQLValue = null | bigint | number | string | Uint8Array
 type Command = { sql: string; params?: SQLValue[] }
@@ -24,7 +25,7 @@ export interface SyncOptions {
   /** The device database, e.g. `app:/data/sync.db`. The app grants `sqlite.open` on it. */
   db: string
   url: string
-  kinds: ChangeDef<string, number, any>[]
+  kinds: KindDef[]
   /** Reads the sign-in from the store the source call got (D16), e.g. `() => appSession(store)`. */
   session: () => Session | Promise<Session>
   /** Tests only: a fake network. */
@@ -64,8 +65,6 @@ const PARKED = Number.MAX_SAFE_INTEGER
 // D11: 2s doubling to 5 min, ±20% jitter so phones don't retry in step.
 const backoff = (attempts: number) => Math.min(2000 * 2 ** (attempts - 1), 300_000) * (0.8 + 0.4 * Math.random())
 const num = (v: unknown) => (v === null ? null : Number(v))
-// For values the library doesn't control (server answers, thrown errors): read their fields as unknown.
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 
 // Exact's fetch throws a FetchError with kind Network (no connection) or Timeout.
 const fetchKind = (error: unknown) => (isObject(error) && error.name === 'FetchError' && typeof error.kind === 'string' ? error.kind : undefined)

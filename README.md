@@ -87,7 +87,9 @@ answers `retry`.
 Server helper (`exact-sync/server`): `changesHandler({ db, kinds, user })` is the whole route. It
 applies each change once by its ID, recording the ID in the same transaction as `apply`, in the
 order the device made them. It reaches the database through a small adapter (`transaction`,
-`run`, `get`), and 0.x ships SQLite/libSQL only. It creates its own tables, or with
+`run`, `get`), and 0.x ships SQLite/libSQL only. In `apply`, `tx.get(sql, params, schema)` checks
+the row with a Standard Schema and types it; without a schema its columns are `unknown`. Params
+are SQL values (`SqlParam`). It creates its own tables, or with
 `migrate: false` the app runs the SQL from `npx exact-sync migrations`.
 
 Testing (`exact-sync/testing`): the real client and server in one process, with a fake network

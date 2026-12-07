@@ -1,6 +1,6 @@
 // Shared (no server code), so `changes.ts` can import it on the phone too.
 // A global brand, not plain instanceof: an app and its server may load two copies of exact-sync.
-const BRAND = Symbol.for('exact-sync.refusal')
+const BRAND: unique symbol = Symbol.for('exact-sync.refusal')
 export class Refusal extends Error {
   override name = 'Refusal'
   constructor(reason: string) {

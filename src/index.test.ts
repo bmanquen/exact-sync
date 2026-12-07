@@ -35,7 +35,8 @@ test('optimistic runs against rows from the query', async () => {
   const [o] = adjust.optimistic({ storeId: 's', itemId: 's-1', delta: 3 })
   assert.equal(o!.query, stock)
   assert.deepEqual(o!.params, { storeId: 's' })
-  assert.deepEqual(o!.update(await stock.fetch({ storeId: 's' }, { url: '', headers: {}, fetch })), [{ itemId: 's-1', qty: 4 }])
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- a list's update takes never; this one came from on(stock, ...)
+  assert.deepEqual((o!.update as (rows: unknown) => unknown)(await stock.fetch({ storeId: 's' }, { url: '', headers: {}, fetch })), [{ itemId: 's-1', qty: 4 }])
   assert.deepEqual(defineChange('n', 1, { payload: stock.params, apply: () => {} }).optimistic({ storeId: 's' }), [])
 })
 
@@ -81,7 +82,7 @@ test('a missing from step throws and names the version', () => {
     /count@3: from\[2\] is missing, so version 2 changes/,
   )
   assert.throws(() => defineChange('count', 2, { payload, apply }), /count@2: from\[1\] is missing/)
-  const ok = defineChange('count', 3, { payload, apply, from: { 1: (v) => v, 2: (v) => ({ n: v.n }) } })
+  const ok = defineChange('count', 3, { payload, apply, from: { 1: (v) => v, 2: (v: { n: number }) => ({ n: v.n }) } })
   assert.deepEqual(ok.from[2]!({ n: 1, old: true }), { n: 1 })
 })
 
