@@ -63,11 +63,15 @@ Client (`exact-sync/client`), called from the app's sources:
 
 - `createSync({ storage, db, url, kinds, session })`, made on each source call with that call's
   `storage` and `session: () => ({ user, headers }) | null`, then `enqueue`, `flush`, `pending`,
-  `load`, `view` and `wipe`. `remember`/`view` by key are the low-level layer under `load`.
+  `waiting`, `load`, `view` and `wipe`. `waiting()` is the signed-in user's line as
+  `{ count, error, stuckSince }`, with `stuckSince` in Unix ms. `remember`/`view` by key are the low-level layer under `load`.
 - One outbox on the device, sent oldest first, up to 100 per request. A change is deleted once
   the server applies or refuses it. A stuck change never gives up: it waits at the head of the
-  line with exponential backoff, kept as a `retryAt` in the outbox because the library has no
-  timer of its own.
+  line with exponential backoff (2s doubling to 5 min, ±20% jitter, `Retry-After` honored), kept
+  as a `retryAt` in the outbox because the library has no timer of its own: `flush` sends nothing
+  before it, and `flush({ now: true })`, for launch and reconnect, skips the wait. No network
+  doesn't grow the wait. A 4xx that resending can't fix (all but 401, 408, 425 and 429) waits for
+  the next `flush({ now: true })`.
 - Change IDs are UUIDs made on the device, so new items need no ID swap. Each change remembers
   its user, and `flush` sends only the signed-in user's changes. A 401 keeps everything and waits
   for a new token.

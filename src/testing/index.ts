@@ -16,14 +16,15 @@ export interface TestSyncOptions {
   queries?: Query[]
   /** The signed-in user at start. Default 'alex'. */
   user?: string | null
-  /** The app's own GET handlers by path, e.g. { '/stock': (req, { db }) => Response.json(...) }. */
+  /** The app's own GET handlers by path, e.g. { '/stock': (req, { db }) => Response.json(...) }.
+   * A `/changes` route replaces the real one, e.g. to play a failing or older server; `server.handler` is the real one. */
   routes?: Record<string, Route>
 }
 
 // What Exact's fetch throws with no network.
 const offline = () => Object.assign(new Error('Network unreachable'), { name: 'FetchError', kind: 'Network' })
 
-export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: TestSyncOptions) {
+export function createTestSync({ kinds, user = 'alex', routes = {} }: TestSyncOptions) {
   const dir = mkdtempSync(join(tmpdir(), 'exact-sync-'))
   // The server outlives device restarts, so it keeps one adapter on its file (node:sqlite blocks on two).
   const db = new DatabaseSync(join(dir, 'server.db'))
@@ -42,7 +43,7 @@ export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: T
     if (!net.online) throw offline()
     const req = input instanceof Request ? new Request(input, init) : new Request(new URL(String(input), 'http://exact-sync.test'), init)
     const path = new URL(req.url).pathname
-    const route: Route | undefined = path === '/changes' ? (r) => handler(r) : routes[path]
+    const route: Route | undefined = routes[path] ?? (path === '/changes' ? (r) => handler(r) : undefined)
     if (!route) return new Response('Not found', { status: 404 })
     if (net.duplicate) {
       net.duplicate--
@@ -62,11 +63,9 @@ export function createTestSync({ kinds, queries, user = 'alex', routes = {} }: T
     createSync({
       storage: nodeStorage(dir),
       db: 'app:/data/sync.db',
-      url: '/changes',
+      url: 'http://exact-sync.test',
       kinds,
-      queries,
-      headers: async (): Promise<Record<string, string>> => (current ? { authorization: `Bearer ${current}` } : {}),
-      user: () => current,
+      session: () => (current ? { user: current, headers: { authorization: `Bearer ${current}` } } : null),
       fetch: fetchFor(generation),
     })
   let client = start()
