@@ -167,7 +167,7 @@ function harness(t: TestContext) {
   t.after(() => s.close())
   t.mock.timers.enable({ apis: ['Date'], now: T0 })
   t.mock.method(Math, 'random', () => 0.5) // no jitter
-  const qty = () => (s.server.db.prepare("SELECT qty FROM stock WHERE id = 'milk'").get() as { qty: number }).qty
+  const qty = () => Number(s.server.db.prepare("SELECT qty FROM stock WHERE id = 'milk'").get()?.qty)
   return { s, sent, qty, serve: (answer: Answer | null) => void (serve = answer ?? ((req) => s.server.handler(req))) }
 }
 const T0 = 1_800_000_000_000
@@ -319,10 +319,10 @@ test('overlapping flushes run one at a time: the line is posted once and both ca
 
 test("the flush request carries Exact's 30 s deadline, so a server that never answers ends as a Timeout", async (t) => {
   const s = setup(t)
-  const inits: any[] = []
-  const send = (async (_url: string, init: any) => (inits.push(init), Response.json({ results: [] }))) as typeof fetch
+  const inits: (RequestInit & { exactTimeout?: number })[] = []
+  const send = async (_url: string, init: RequestInit & { exactTimeout?: number }) => (inits.push(init), Response.json({ results: [] }))
   const client = createSync({ storage: s.storage, db: 'app:/data/sync.db', url: '/api', kinds: [adjust], session: () => ({ user: 'alex', headers: {} }), fetch: send })
   await client.enqueue(adjust({ itemId: 'a', delta: 1 }))
   await client.flush()
-  assert.equal(inits[0].exactTimeout, 30_000)
+  assert.equal(inits[0]?.exactTimeout, 30_000)
 })
