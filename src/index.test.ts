@@ -11,6 +11,7 @@ const schema = <T>(check: (v: any) => boolean): StandardSchemaV1<T> => ({
 type Stock = { itemId: string; qty: number }
 const stock = defineQuery('stock', {
   params: schema<{ storeId: string }>((v) => typeof v?.storeId === 'string'),
+  rows: schema<Stock[]>((v) => Array.isArray(v)),
   fetch: async ({ storeId }) => [{ itemId: `${storeId}-1`, qty: 1 }] satisfies Stock[],
 })
 
@@ -35,9 +36,12 @@ test('optimistic runs against rows from the query', async () => {
   const [o] = adjust.optimistic({ storeId: 's', itemId: 's-1', delta: 3 })
   assert.equal(o!.query, stock)
   assert.deepEqual(o!.params, { storeId: 's' })
-  // oxlint-disable-next-line typescript/consistent-type-assertions -- a list's update takes never; this one came from on(stock, ...)
-  assert.deepEqual((o!.update as (rows: unknown) => unknown)(await stock.fetch({ storeId: 's' }, { url: '', headers: {}, fetch })), [{ itemId: 's-1', qty: 4 }])
+  assert.deepEqual(o!.update(await stock.fetch({ storeId: 's' }, { url: '', headers: {}, fetch })), [{ itemId: 's-1', qty: 4 }])
   assert.deepEqual(defineChange('n', 1, { payload: stock.params, apply: () => {} }).optimistic({ storeId: 's' }), [])
+  const odd = defineQuery('odd', { params: stock.params, rows: stock.rows, fetch: async () => [] satisfies Stock[] })
+  const bad = defineQuery('bad', { params: stock.params, rows: schema<Stock[]>(() => false), fetch: async () => [] })
+  assert.deepEqual(await odd.fetch({ storeId: 's' }, { url: '', headers: {}, fetch }), [])
+  await assert.rejects(bad.fetch({ storeId: 's' }, { url: '', headers: {}, fetch }), /bad: the server's answer doesn't match rows: invalid/)
 })
 
 test('a get/rows query fetches with the client\'s URL and headers and checks the answer', async () => {
@@ -105,7 +109,7 @@ function typeTests() {
     // @ts-expect-error c.amount does not exist
     apply: (tx, c) => tx.run('', [c.amount]),
   })
-  // optimistic's rows are inferred from fetch: Stock[], so qty is a number and missing fields fail.
+  // optimistic's rows are inferred from the query's rows: Stock[], so qty is a number and missing fields fail.
   defineChange('x', 1, {
     payload: schema<{ storeId: string }>(() => true),
     optimistic: (c) => [

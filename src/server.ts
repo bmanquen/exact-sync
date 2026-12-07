@@ -1,6 +1,7 @@
 import { isObject } from './guards.ts'
 import type { AdapterTx, KindDef, Row, SqlParam, StandardSchemaV1, SyncTx } from './index.ts'
 import { Refusal } from './refuse.ts'
+import { upgrade } from './upgrade.ts'
 
 /**
  * The database adapter (D2). `transaction` commits when `fn` resolves and rolls back when it throws;
@@ -112,17 +113,9 @@ async function applyOne(
       // The device reused a seq for a new change ID; applying it would break device order.
       if (seq <= last) return { id, ok: false, error: `seq ${seq} was already used by another change` }
 
-      const at = kind.lastIndexOf('@')
-      const def = byName.get(kind.slice(0, at))
-      const version = Number(kind.slice(at + 1))
-      if (at < 0 || !def || !Number.isInteger(version) || version < 1 || version > def.version) return { id, ok: false, retry: true }
-
-      let value: unknown = payload
-      for (let v = version; v < def.version; v++) {
-        const step = def.from?.[v]
-        if (!step) throw new Error(`${def.kind}: no \`from\` step for version ${v}`)
-        value = step(value)
-      }
+      const upgraded = upgrade(byName, kind, payload)
+      if (!upgraded) return { id, ok: false, retry: true }
+      const { def, value } = upgraded
       const checked: StandardSchemaV1.Result<unknown> = await def.payload['~standard'].validate(value)
       if (checked.issues) throw new Refusal(`invalid payload: ${checked.issues.map((i) => i.message).join('; ')}`)
 

@@ -55,7 +55,7 @@ Shared definitions, imported by the app and the server:
   The library has no merge rules: how changes combine is the app's logic in `apply`.
 - `defineQuery(name, { params, get, rows })`: a read, still the app's own REST GET. `get` turns the params
   into a path, encoding each one (`` get: ({ storeId }) => `/stores/${encodeURIComponent(storeId)}/stock` ``),
-  the client adds the server's URL and the sign-in headers, and the answer is checked against `rows`. For a read that doesn't fit, `fetch(params, { url, headers, fetch })` does it by hand.
+  the client adds the server's URL and the sign-in headers, and the answer is checked against `rows`. For a read that doesn't fit, `fetch(params, { url, headers, fetch })` does it by hand, and its answer is still checked against `rows`.
 - A new version carries `from: { 1: (v1) => v2 }`, so the server upgrades older changes. A
   version the server doesn't know yet waits with `retry`, and nothing is lost.
 
@@ -75,8 +75,11 @@ Client (`exact-sync/client`), called from the app's sources:
 - Change IDs are UUIDs made on the device, so new items need no ID swap. Each change remembers
   its user, and `flush` sends only the signed-in user's changes. A 401 keeps everything and waits
   for a new token.
-- A `seen` table holds the server's last answers, and `view` returns them with waiting changes on
-  top. Sign-out wipes the outbox and `seen`. The library migrates its own tables on the device.
+- A `seen` table holds the server's last answers, and `view` returns them with the signed-in
+  user's waiting changes on top, each run through its kind's `optimistic` (older versions upgraded
+  through `from`). `load(query, params)` flushes, fetches, saves and returns that view; when the
+  fetch fails, it returns the saved answer with the changes on top instead. Saved answers are
+  checked against `rows` when read back. Sign-out wipes the outbox and `seen`. The library migrates its own tables on the device.
 
 Protocol: `POST /changes` with `{ v: 1, clientId, changes: [{ id, seq, userId, kind, payload }] }` answers
 `{ results: [{ id, ok, error?, retry? }] }`, in order, stopping at the first `retry`. `clientId` is
