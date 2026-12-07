@@ -19,10 +19,22 @@ export declare namespace StandardSchemaV1 {
   type InferOutput<S extends StandardSchemaV1> = NonNullable<S['~standard']['types']>['output']
 }
 
-/** A server transaction from the database adapter (D2). `apply` runs inside one. */
-export interface SyncTx {
-  run(sql: string, params?: unknown[]): Promise<void>
-  get<T>(sql: string, params?: unknown[]): Promise<T | undefined>
+/** A row from `get`: its columns by name, unchecked. */
+export type Row = Record<string, unknown>
+/** A value `run` and `get` bind to a `?`. As libSQL does, a boolean is stored as 1/0, a Date as Unix ms and an ArrayBuffer as a blob. */
+export type SqlParam = null | string | number | bigint | boolean | Uint8Array | ArrayBuffer | Date
+
+/** What a database adapter gives each transaction (D2): plain SQL, no schemas. */
+export interface AdapterTx {
+  run(sql: string, params?: SqlParam[]): Promise<void>
+  get(sql: string, params?: SqlParam[]): Promise<Row | undefined>
+}
+
+/** The transaction `apply` runs in. Give `get` a Standard Schema to check the row and type it; a row that
+ * doesn't match throws, so the request fails and the change waits (D12). */
+export interface SyncTx extends AdapterTx {
+  get(sql: string, params?: SqlParam[]): Promise<Row | undefined>
+  get<S extends StandardSchemaV1>(sql: string, params: SqlParam[], schema: S): Promise<StandardSchemaV1.InferOutput<S> | undefined>
 }
 
 /** What the client hands a query's `fetch`: the server's base URL and the signed-in headers (D21, Q13). */
@@ -33,10 +45,16 @@ export interface FetchContext {
 }
 
 /** A read: the app's own REST GET, named and typed once (D13). */
-export interface Query<Params = any, Rows = any> {
+export interface Query<Params, Rows> {
   readonly name: string
   readonly params: StandardSchemaV1<unknown, Params>
   readonly fetch: (params: Params, ctx: FetchContext) => Promise<Rows>
+}
+/** Any query, as a list such as `queries` holds it. Its `fetch` takes `never`, so nothing can call it unchecked. */
+export interface SomeQuery {
+  readonly name: string
+  readonly params: StandardSchemaV1
+  readonly fetch: (params: never, ctx: FetchContext) => Promise<unknown>
 }
 
 /** The simple form (D21): a GET path, and a schema the answer must match. The client adds the URL and headers. */
@@ -49,17 +67,21 @@ export function defineQuery<S extends StandardSchemaV1, Rows>(
   name: string,
   def: { params: S; fetch: (params: StandardSchemaV1.InferOutput<S>, ctx?: FetchContext) => Promise<Rows> },
 ): Query<StandardSchemaV1.InferOutput<S>, Rows>
-export function defineQuery(name: string, def: any): Query {
-  if (def.fetch) return { name, params: def.params, fetch: def.fetch }
+export function defineQuery(
+  name: string,
+  def: { params: StandardSchemaV1; get: (params: unknown) => string; rows: StandardSchemaV1 } | { params: StandardSchemaV1; fetch: (params: unknown, ctx?: FetchContext) => Promise<unknown> },
+): SomeQuery {
+  if ('fetch' in def) return { name, params: def.params, fetch: def.fetch }
+  const { get, rows } = def
   const fetch = async (params: unknown, ctx?: FetchContext) => {
     if (!ctx) throw new Error(`query ${name}: call it through the sync client, which knows the server's URL`)
     // Trim and join, not new URL(path, base), which would drop a base path like /api.
-    const res = await ctx.fetch(`${ctx.url.replace(/\/+$/, '')}/${def.get(params).replace(/^\/+/, '')}`, { headers: ctx.headers })
+    const res = await ctx.fetch(`${ctx.url.replace(/\/+$/, '')}/${get(params).replace(/^\/+/, '')}`, { headers: ctx.headers })
     if (!res.ok) throw Object.assign(new Error(`query ${name}: the server answered ${res.status}`), { status: res.status })
     const body = await res.json().catch(() => {
       throw Object.assign(new Error(`query ${name}: the server answered ${res.status} but not JSON`), { status: res.status })
     })
-    const checked = await def.rows['~standard'].validate(body)
+    const checked = await rows['~standard'].validate(body)
     if (checked.issues) throw new Error(`query ${name}: the server's answer doesn't match rows: ${checked.issues[0]?.message ?? 'invalid'}`)
     return checked.value
   }
@@ -67,10 +89,16 @@ export function defineQuery(name: string, def: any): Query {
 }
 
 /** One saved answer a change alters on screen now, and how. */
-export interface Optimistic<Params = any, Rows = any> {
+export interface Optimistic<Params, Rows> {
   readonly query: Query<Params, Rows>
   readonly params: Params
   readonly update: (rows: Rows) => Rows
+}
+/** Any optimistic entry, as `optimistic` returns a list of them. */
+export interface SomeOptimistic {
+  readonly query: SomeQuery
+  readonly params: unknown
+  readonly update: (rows: never) => unknown
 }
 
 /** For `optimistic`: `params` and `rows` are typed from the query. */
@@ -91,10 +119,24 @@ export interface ChangeDef<Kind extends string = string, Version extends number 
   readonly version: Version
   readonly payload: S
   // A function of the change, not an array of on(query, (c) => …): TypeScript can't infer `c` inside a nested call.
-  readonly optimistic: (change: StandardSchemaV1.InferOutput<S>) => readonly Optimistic[]
+  readonly optimistic: (change: StandardSchemaV1.InferOutput<S>) => readonly SomeOptimistic[]
   readonly apply: (tx: SyncTx, change: StandardSchemaV1.InferOutput<S>, ctx: { user: string }) => unknown
   /** `from[n]` upgrades a version n payload to version n + 1 (D14). */
-  readonly from: { readonly [version: number]: (old: any) => unknown }
+  readonly from: { readonly [version: number]: Upgrade }
+}
+
+/** A `from` step. Its input is the old version's payload, not checked by a schema, so an untyped step gets
+ * `unknown`; a step that declares its input's type is trusted with it (method syntax lets it fit). */
+type Upgrade = { step(old: unknown): unknown }['step']
+
+/** Any kind, as a list such as `kinds` holds it: the parts the library calls, with the payload unchecked by type. */
+export interface KindDef {
+  readonly kind: string
+  readonly version: number
+  readonly payload: StandardSchemaV1
+  // A method, so a kind's typed `apply` fits; the server calls it only with a payload its schema checked.
+  apply(tx: SyncTx, change: unknown, ctx: { user: string }): unknown
+  readonly from: { readonly [version: number]: Upgrade }
 }
 
 export function defineChange<const Kind extends string, const Version extends number, S extends StandardSchemaV1>(
@@ -102,12 +144,12 @@ export function defineChange<const Kind extends string, const Version extends nu
   version: Version,
   def: {
     payload: S
-    optimistic?: (change: StandardSchemaV1.InferOutput<S>) => readonly Optimistic[]
+    optimistic?: (change: StandardSchemaV1.InferOutput<S>) => readonly SomeOptimistic[]
     apply: (tx: SyncTx, change: StandardSchemaV1.InferOutput<S>, ctx: { user: string }) => unknown
-    from?: { [version: number]: (old: any) => unknown }
+    from?: { [version: number]: Upgrade }
   },
 ): ChangeDef<Kind, Version, S> {
-  const name = `${kind}@${version}` as const
+  const name: `${Kind}@${Version}` = `${kind}@${version}`
   if (!kind || kind.includes('@')) throw new Error(`defineChange: kind "${kind}" must be non-empty and can't contain "@"`)
   if (!Number.isInteger(version) || version < 1) throw new Error(`defineChange ${name}: version must be a whole number from 1`)
   const from = def.from ?? {}

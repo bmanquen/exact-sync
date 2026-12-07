@@ -5,15 +5,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { changesHandler, createSync, nodeStorage, sqlite, type ChangeDef, type Query, type SyncClient } from './deps.ts'
+import { changesHandler, createSync, nodeStorage, sqlite, type KindDef, type SomeQuery, type SyncClient } from './deps.ts'
 
 // `db` is the connection changesHandler uses, so a write made while a change's `apply` awaits joins that
 // change's transaction and rolls back with it.
 export type Route = (req: Request, server: { db: DatabaseSync }) => Response | Promise<Response>
 
 export interface TestSyncOptions {
-  kinds: ChangeDef<string, number, any>[]
-  queries?: Query[]
+  kinds: KindDef[]
+  queries?: SomeQuery[]
   /** The signed-in user at start. Default 'alex'. */
   user?: string | null
   /** The app's own GET handlers by path, e.g. { '/stock': (req, { db }) => Response.json(...) }.

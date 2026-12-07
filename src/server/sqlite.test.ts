@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createClient } from '@libsql/client';
 import { sqlite, migrations } from './sqlite.ts';
 import { changesHandler, type SyncDb } from '../server.ts';
+import type { SqlParam } from '../index.ts';
 import { defineChange, refuse, type StandardSchemaV1 } from '../index.ts';
 
 // Each client opens a file, so a test can close it and reopen the same database.
@@ -52,10 +53,10 @@ function route(db: SyncDb, options: { migrate?: boolean } = {}) {
   };
 }
 
-const read = <T>(db: SyncDb, sql: string, params?: unknown[]) => db.transaction((tx) => tx.get<T>(sql, params));
-const counter = async (db: SyncDb) => (await read<{ n: number }>(db, 'SELECT n FROM counter'))!.n;
+const read = (db: SyncDb, sql: string, params?: SqlParam[]) => db.transaction((tx) => tx.get(sql, params));
+const counter = async (db: SyncDb) => (await read(db, 'SELECT n FROM counter'))!.n;
 const lastSeq = async (db: SyncDb, clientId = 'c1', user = 'u1') =>
-  (await read<{ last_seq: number }>(db, 'SELECT last_seq FROM sync_clients WHERE client_id = ? AND user_id = ?', [clientId, user]))?.last_seq;
+  (await read(db, 'SELECT last_seq FROM sync_clients WHERE client_id = ? AND user_id = ?', [clientId, user]))?.last_seq;
 
 for (const [name, open] of Object.entries(clients)) {
   const fresh = () => join(mkdtempSync(join(tmpdir(), 'exact-sync-')), 'server.db');
@@ -75,17 +76,17 @@ for (const [name, open] of Object.entries(clients)) {
     const send = route(c.db);
     assert.deepEqual(await send([{ id: 'a', seq: 1 }, { id: 'b', seq: 2 }]), [{ id: 'a', ok: true }, { id: 'b', ok: true }]);
     assert.equal(await counter(c.db), 2);
-    const row = await read<{ version: number }>(c.db, 'SELECT version FROM sync_schema');
+    const row = await read(c.db, 'SELECT version FROM sync_schema');
     assert.equal(row!.version, 1);
-    const applied = await read<{ applied_at: string }>(c.db, "SELECT applied_at FROM sync_applied WHERE change_id = 'a'");
-    assert.match(applied!.applied_at, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
+    const applied = await read(c.db, "SELECT applied_at FROM sync_applied WHERE change_id = 'a'");
+    assert.match(String(applied!.applied_at), /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
     c.close();
   });
 
   test(`${name}: migrate: false fails at startup until the printed SQL is applied`, async () => {
     const c = open(fresh());
     await assert.rejects(c.db.setup({ migrate: false }), /missing.*npx exact-sync migrations/);
-    assert.equal((await read<{ n: number }>(c.db, "SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'sync_%'"))!.n, 0);
+    assert.equal((await read(c.db, "SELECT count(*) AS n FROM sqlite_master WHERE name LIKE 'sync_%'"))!.n, 0);
 
     await c.exec(execFileSync(process.execPath, ['src/cli.ts', 'migrations'], { encoding: 'utf8' }));
     await c.db.setup({ migrate: false });
@@ -179,3 +180,14 @@ test('migrations is idempotent and never lowers the schema version', () => {
   db.exec(migrations);
   assert.equal(Number(db.prepare('SELECT version FROM sync_schema').get()?.version), 99);
 });
+
+for (const [name, open] of Object.entries(clients)) {
+  test(`${name}: a Date binds as Unix ms and an ArrayBuffer as a blob, as libSQL does`, async () => {
+    const c = open(join(mkdtempSync(join(tmpdir(), 'exact-sync-')), 'server.db'));
+    await c.exec('CREATE TABLE t (at INTEGER, b BLOB, f INTEGER)');
+    await c.db.transaction((tx) => tx.run('INSERT INTO t VALUES (?, ?, ?)', [new Date(1_800_000_000_000), new Uint8Array([1, 2]).buffer, false]));
+    const row = await read(c.db, 'SELECT at, hex(b) AS b, f FROM t');
+    assert.deepEqual({ ...row }, { at: 1_800_000_000_000, b: '0102', f: 0 });
+    c.close();
+  });
+}

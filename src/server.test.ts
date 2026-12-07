@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { applyChanges, changesHandler, type SyncDb } from './server.ts'
-import { defineChange, refuse, Refusal, type StandardSchemaV1, type SyncTx } from './index.ts'
+import { defineChange, refuse, Refusal, type AdapterTx, type SqlParam, type StandardSchemaV1 } from './index.ts'
 
 // Stand-in adapter until #3's SQLite adapter lands: in-memory node:sqlite with the D20 tables.
 function memoryDb(): SyncDb & { sql: DatabaseSync } {
@@ -10,10 +10,10 @@ function memoryDb(): SyncDb & { sql: DatabaseSync } {
   sql.exec(`
     CREATE TABLE stock (id TEXT PRIMARY KEY, qty INTEGER NOT NULL);
     INSERT INTO stock VALUES ('a', 0), ('b', 0);`)
-  const tx: SyncTx = {
-    async run(q, p: SQLInputValue[] = []) { sql.prepare(q).run(...p) },
-    // oxlint-disable-next-line typescript/consistent-type-assertions -- SyncTx.get<T> hands the untyped row to the caller as the T it asked for
-    async get(q, p: SQLInputValue[] = []) { return sql.prepare(q).get(...p) as any },
+  const bind = (p: SqlParam[] = []): SQLInputValue[] => p.map((v) => (typeof v === 'boolean' || v instanceof Date ? Number(v) : v instanceof ArrayBuffer ? new Uint8Array(v) : v))
+  const tx: AdapterTx = {
+    async run(q, p) { sql.prepare(q).run(...bind(p)) },
+    async get(q, p) { return sql.prepare(q).get(...bind(p)) },
   }
   return {
     sql,
@@ -39,6 +39,9 @@ function memoryDb(): SyncDb & { sql: DatabaseSync } {
 
 // oxlint-disable-next-line typescript/consistent-type-assertions -- a test schema that accepts any value as T
 const anything = <T>(): StandardSchemaV1<T> => ({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: value as T }) } })
+const stockRow: StandardSchemaV1<unknown, { qty: number }> = {
+  '~standard': { version: 1, vendor: 'test', validate: (v: any) => (typeof v?.qty === 'number' ? { value: { qty: v.qty } } : { issues: [{ message: 'qty must be a number' }] }) },
+}
 let applied = 0
 // v2 renamed `delta` to `by`; v1 changes are upgraded with `from`.
 const adjust = defineChange('stock.adjust', 2, {
@@ -46,7 +49,7 @@ const adjust = defineChange('stock.adjust', 2, {
   from: { 1: ({ itemId, delta }: { itemId: string; delta: number }) => ({ itemId, by: delta }) },
   async apply(tx, c) {
     applied++
-    const row = await tx.get<{ qty: number }>('SELECT qty FROM stock WHERE id = ?', [c.itemId])
+    const row = await tx.get('SELECT qty FROM stock WHERE id = ?', [c.itemId], stockRow)
     if (!row) throw refuse('item removed')
     await tx.run('UPDATE stock SET qty = qty + ? WHERE id = ?', [c.by, c.itemId])
     if (row.qty + c.by < 0) throw refuse('stock below zero') // after a write: proves the rollback
@@ -283,4 +286,13 @@ test('a refusal from another copy of exact-sync is still a refusal', async () =>
   assert.deepEqual(await applyChanges({ v: 1, clientId: 'c1', changes: [{ id: 'x', seq: 1, userId: 'u1', kind: 'other@1', payload: {} }] }, { db, kinds: [other], user: 'u1' }),
     { results: [{ id: 'x', ok: false, error: 'nope' }] })
   assert.equal(new Error('plain') instanceof Refusal, false)
+})
+
+test("tx.get with a schema checks the row: one that doesn't match fails the request and the change waits", async () => {
+  const { db, send } = await setup()
+  db.sql.exec("UPDATE stock SET qty = 'lots' WHERE id = 'a'")
+  await assert.rejects(send([ch('x', 1)]), /tx.get: the row doesn't match its schema: qty must be a number/)
+  assert.equal(db.sql.prepare('SELECT count(*) AS n FROM sync_applied').get()!.n, 0)
+  db.sql.exec("UPDATE stock SET qty = 0 WHERE id = 'a'")
+  assert.deepEqual(await send([ch('x', 1)]), { results: [{ id: 'x', ok: true }] })
 })

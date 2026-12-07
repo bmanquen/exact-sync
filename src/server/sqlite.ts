@@ -1,18 +1,19 @@
 // exact-sync/server/sqlite: the SyncDb adapter (PRD D2) for node:sqlite and @libsql/client, and the
 // library's own server tables (D15, D20).
 
-import type { SyncTx } from '../index.ts';
+import type { AdapterTx, Row, SqlParam } from '../index.ts';
 import type { SyncDb } from '../server.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Structural types, so neither client is a dependency of this package.
+type NodeParam = Exclude<SqlParam, boolean | ArrayBuffer | Date>;
 interface NodeSqlite {
   exec(sql: string): void;
-  prepare(sql: string): { run(...params: any[]): unknown; get(...params: any[]): unknown };
+  prepare(sql: string): { run(...params: NodeParam[]): unknown; get(...params: NodeParam[]): unknown };
 }
 interface Libsql {
   transaction(mode: 'write'): Promise<{
-    execute(stmt: { sql: string; args: any[] }): Promise<{ rows: unknown[] }>;
+    execute(stmt: { sql: string; args: SqlParam[] }): Promise<{ rows: unknown[] }>;
     commit(): Promise<void>;
     rollback(): Promise<void>;
     close(): void;
@@ -57,7 +58,7 @@ export function sqlite(client: NodeSqlite | Libsql): SyncDb {
   // Marks code running inside one of this adapter's transactions; a flag would also reject concurrent requests.
   // Work started inside `fn` that outlives it, such as a timer, also counts as nested.
   const inside = new AsyncLocalStorage<true>();
-  const transaction = <T>(fn: (tx: SyncTx) => Promise<T>): Promise<T> => {
+  const transaction = <T>(fn: (tx: AdapterTx) => Promise<T>): Promise<T> => {
     // It would wait on the queue behind its own parent forever.
     if (inside.getStore()) return Promise.reject(new Error('exact-sync: db.transaction cannot be nested; use the tx you were given'));
     const result = queue.then(() => begin((tx) => inside.run(true, () => fn(tx))));
@@ -73,13 +74,13 @@ export function sqlite(client: NodeSqlite | Libsql): SyncDb {
         });
       }
       const row = await transaction(async (tx) => {
-        const tables = await tx.get<{ n: number }>(
+        const tables = await tx.get(
           "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('sync_applied', 'sync_clients', 'sync_schema')",
         );
         if (tables?.n !== 3) return undefined;
-        return tx.get<{ version: number }>('SELECT version FROM sync_schema WHERE id = 1');
+        return tx.get('SELECT version FROM sync_schema WHERE id = 1');
       });
-      if (!row || row.version < SCHEMA_VERSION) {
+      if (!row || Number(row.version) < SCHEMA_VERSION) {
         throw new Error(
           `exact-sync: the sync tables are ${row ? `at schema version ${row.version}, older than ${SCHEMA_VERSION}` : 'missing'}. ` +
             'Run `npx exact-sync migrations` and apply its SQL, or remove `migrate: false`.',
@@ -90,18 +91,18 @@ export function sqlite(client: NodeSqlite | Libsql): SyncDb {
 }
 
 function nodeTransaction(db: NodeSqlite) {
-  // node:sqlite rejects booleans; libSQL stores them as 1/0, so match it.
-  const args = (params: unknown[] = []) => params.map((p) => (typeof p === 'boolean' ? Number(p) : p));
-  const tx: SyncTx = {
+  // node:sqlite rejects these; store them as libSQL does.
+  const args = (params: SqlParam[] = []): NodeParam[] =>
+    params.map((p) => (typeof p === 'boolean' || p instanceof Date ? Number(p) : p instanceof ArrayBuffer ? new Uint8Array(p) : p));
+  const tx: AdapterTx = {
     async run(sql, params) {
       db.prepare(sql).run(...args(params));
     },
     async get(sql, params) {
-      // oxlint-disable-next-line typescript/consistent-type-assertions -- SyncTx.get<T> hands the untyped row to the caller as the T it asked for
-      return numbers(db.prepare(sql).get(...args(params))) as any;
+      return numbers(db.prepare(sql).get(...args(params)));
     },
   };
-  return async <T>(fn: (tx: SyncTx) => Promise<T>): Promise<T> => {
+  return async <T>(fn: (tx: AdapterTx) => Promise<T>): Promise<T> => {
     db.exec('BEGIN IMMEDIATE');
     try {
       const result = await fn(tx);
@@ -117,7 +118,7 @@ function nodeTransaction(db: NodeSqlite) {
 }
 
 function libsqlTransaction(client: Libsql) {
-  return async <T>(fn: (tx: SyncTx) => Promise<T>): Promise<T> => {
+  return async <T>(fn: (tx: AdapterTx) => Promise<T>): Promise<T> => {
     const t = await client.transaction('write');
     try {
       const result = await fn({
@@ -125,8 +126,7 @@ function libsqlTransaction(client: Libsql) {
           await t.execute({ sql, args: params });
         },
         async get(sql, params = []) {
-          // oxlint-disable-next-line typescript/consistent-type-assertions -- SyncTx.get<T> hands the untyped row to the caller as the T it asked for
-          return numbers((await t.execute({ sql, args: params })).rows[0]) as any;
+          return numbers((await t.execute({ sql, args: params })).rows[0]);
         },
       });
       await t.commit();
@@ -142,7 +142,7 @@ function libsqlTransaction(client: Libsql) {
 
 // With node:sqlite `readBigInts` or libSQL `intMode: 'bigint'`, integers come back as bigints; the library's
 // code compares and adds numbers, so return them as numbers. Integers too big for a number stay bigints.
-function numbers(row: unknown) {
+function numbers(row: unknown): Row | undefined {
   if (!row) return undefined;
   const number = (v: unknown) => (typeof v === 'bigint' && Number.isSafeInteger(Number(v)) ? Number(v) : v);
   return Object.fromEntries(Object.entries(row).map(([k, v]) => [k, number(v)]));

@@ -1,4 +1,5 @@
-import type { ChangeDef, StandardSchemaV1, SyncTx } from './index.ts'
+import { isObject } from './guards.ts'
+import type { AdapterTx, KindDef, Row, SqlParam, StandardSchemaV1, SyncTx } from './index.ts'
 import { Refusal } from './refuse.ts'
 
 /**
@@ -7,7 +8,7 @@ import { Refusal } from './refuse.ts'
  * `migrate: false` only checks them and throws "run `npx exact-sync migrations`" (D15).
  */
 export interface SyncDb {
-  transaction<T>(fn: (tx: SyncTx) => Promise<T>): Promise<T>
+  transaction<T>(fn: (tx: AdapterTx) => Promise<T>): Promise<T>
   setup(opts: { migrate: boolean }): Promise<void>
 }
 
@@ -18,7 +19,7 @@ export type ChangeResult =
 
 interface Options {
   db: SyncDb
-  kinds: readonly ChangeDef<string, number, any>[]
+  kinds: readonly KindDef[]
 }
 
 /** Thrown by `applyChanges` for an answer to the whole batch; `changesHandler` turns it into that response.
@@ -32,6 +33,20 @@ class HttpError extends Error {
 }
 const fail = (status: number, message: string) => new HttpError(status, message)
 
+/** The adapter's transaction as `apply` gets it: `get` with a schema checks the row. */
+function withSchemas(tx: AdapterTx): SyncTx {
+  async function get(sql: string, params?: SqlParam[]): Promise<Row | undefined>
+  async function get<S extends StandardSchemaV1>(sql: string, params: SqlParam[], schema: S): Promise<StandardSchemaV1.InferOutput<S> | undefined>
+  async function get(sql: string, params?: SqlParam[], schema?: StandardSchemaV1): Promise<unknown> {
+    const row = await tx.get(sql, params)
+    if (!row || !schema) return row
+    const checked = await schema['~standard'].validate(row)
+    if (checked.issues) throw new Error(`tx.get: the row doesn't match its schema: ${checked.issues.map((i) => i.message).join('; ')}`)
+    return checked.value
+  }
+  return { run: (sql, params) => tx.run(sql, params), get }
+}
+
 /**
  * Applies a `POST /changes` body for a signed-in `user` and returns what to answer:
  * `{ results }` in order, stopping at the first `retry`, or `{ retry: true }` for an unknown `v`.
@@ -42,16 +57,17 @@ export async function applyChanges(
   { db, kinds, user }: Options & { user: string | null },
 ): Promise<{ results: ChangeResult[] } | { retry: true }> {
   if (user === null) throw fail(401, 'not signed in')
-  if (typeof body !== 'object' || body === null || !('v' in body)) throw fail(400, 'expected { v, clientId, changes }')
+  if (!isObject(body) || !('v' in body)) throw fail(400, 'expected { v, clientId, changes }')
   if (body.v !== 1) return { retry: true }
-  const clientId = 'clientId' in body ? body.clientId : undefined
-  const changes = 'changes' in body ? body.changes : undefined
-  if (typeof clientId !== 'string' || !clientId || !Array.isArray(changes)) throw fail(400, 'expected { v, clientId, changes }')
-  for (const c of changes) {
-    if (typeof c !== 'object' || c === null || typeof c.id !== 'string' || !Number.isSafeInteger(c.seq) || c.seq < 1 || typeof c.kind !== 'string')
+  const { clientId, changes: list } = body
+  if (typeof clientId !== 'string' || !clientId || !Array.isArray(list)) throw fail(400, 'expected { v, clientId, changes }')
+  const items: unknown[] = list
+  const changes = items.map((c) => {
+    if (!isObject(c) || typeof c.id !== 'string' || typeof c.seq !== 'number' || !Number.isSafeInteger(c.seq) || c.seq < 1 || typeof c.kind !== 'string')
       throw fail(400, 'each change needs a string id, a positive integer seq and a string kind')
     if (c.userId !== user) throw fail(403, `change ${c.id} belongs to another user`)
-  }
+    return { id: c.id, seq: c.seq, kind: c.kind, payload: c.payload }
+  })
 
   const byName = new Map(kinds.map((k) => [k.kind, k]))
   const results: ChangeResult[] = []
@@ -65,18 +81,20 @@ export async function applyChanges(
 
 async function applyOne(
   db: SyncDb,
-  byName: Map<string, ChangeDef<string, number, any>>,
+  byName: Map<string, KindDef>,
   clientId: string,
   user: string,
   { id, seq, kind, payload }: { id: string; seq: number; kind: string; payload?: unknown },
 ): Promise<ChangeResult> {
+  // A resend gets the outcome stored the first time (D20).
+  const outcome = (stored: Row): ChangeResult => (stored.ok ? { id, ok: true } : { id, ok: false, error: String(stored.error ?? '') })
   // Never down: a refusal is recorded in its own transaction, after later changes may have moved it on.
-  const moveSeq = (tx: SyncTx) =>
+  const moveSeq = (tx: AdapterTx) =>
     tx.run(
       'INSERT INTO sync_clients (client_id, user_id, last_seq) VALUES (?, ?, ?) ON CONFLICT (client_id, user_id) DO UPDATE SET last_seq = MAX(sync_clients.last_seq, excluded.last_seq)',
       [clientId, user, seq],
     )
-  const record = async (tx: SyncTx, error: string | null) => {
+  const record = async (tx: AdapterTx, error: string | null) => {
     await tx.run(
       'INSERT INTO sync_applied (change_id, user_id, client_id, seq, ok, error) VALUES (?, ?, ?, ?, ?, ?)',
       [id, user, clientId, seq, error === null ? 1 : 0, error],
@@ -86,16 +104,11 @@ async function applyOne(
 
   try {
     return await db.transaction(async (tx): Promise<ChangeResult> => {
-      const last = (await tx.get<{ last_seq: number }>(
-        'SELECT last_seq FROM sync_clients WHERE client_id = ? AND user_id = ?',
-        [clientId, user],
-      ))?.last_seq ?? 0
+      const last = Number((await tx.get('SELECT last_seq FROM sync_clients WHERE client_id = ? AND user_id = ?', [clientId, user]))?.last_seq ?? 0)
       if (seq > last + 1) return { id, ok: false, retry: true }
 
-      const stored = await tx.get<{ ok: number; error: string | null }>('SELECT ok, error FROM sync_applied WHERE change_id = ? AND client_id = ? AND user_id = ?', [id, clientId, user])
-      if (stored) {
-        return stored.ok ? { id, ok: true } : { id, ok: false, error: stored.error ?? '' }
-      }
+      const stored = await tx.get('SELECT ok, error FROM sync_applied WHERE change_id = ? AND client_id = ? AND user_id = ?', [id, clientId, user])
+      if (stored) return outcome(stored)
       // The device reused a seq for a new change ID; applying it would break device order.
       if (seq <= last) return { id, ok: false, error: `seq ${seq} was already used by another change` }
 
@@ -113,7 +126,7 @@ async function applyOne(
       const checked: StandardSchemaV1.Result<unknown> = await def.payload['~standard'].validate(value)
       if (checked.issues) throw new Refusal(`invalid payload: ${checked.issues.map((i) => i.message).join('; ')}`)
 
-      await def.apply(tx, checked.value, { user })
+      await def.apply(withSchemas(tx), checked.value, { user })
       await record(tx, null)
       return { id, ok: true }
     })
@@ -122,11 +135,11 @@ async function applyOne(
     // apply's writes rolled back; store the refusal and move last_seq on their own (D20).
     // A concurrent send of the same change may have stored its outcome meanwhile; that one stands.
     const stored = await db.transaction(async (tx) => {
-      const s = await tx.get<{ ok: number; error: string | null }>('SELECT ok, error FROM sync_applied WHERE change_id = ? AND client_id = ? AND user_id = ?', [id, clientId, user])
+      const s = await tx.get('SELECT ok, error FROM sync_applied WHERE change_id = ? AND client_id = ? AND user_id = ?', [id, clientId, user])
       if (!s) await record(tx, e.message)
       return s
     })
-    if (stored) return stored.ok ? { id, ok: true } : { id, ok: false, error: stored.error ?? '' }
+    if (stored) return outcome(stored)
     return { id, ok: false, error: e.message }
   }
 }
