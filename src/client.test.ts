@@ -326,3 +326,17 @@ test("the flush request carries Exact's 30 s deadline, so a server that never an
   await client.flush()
   assert.equal(inits[0]?.exactTimeout, 30_000)
 })
+
+test("an answer that doesn't line up with the request deletes nothing and backs off", async (t) => {
+  const { s, qty, serve } = harness(t)
+  await s.client.enqueue(milk(1))
+  await s.client.enqueue(milk(2))
+  for (const answer of [{ results: [{ id: 'nope', ok: true }] }, { ok: true }, 'not json']) {
+    serve(() => (typeof answer === 'string' ? new Response(answer) : Response.json(answer)))
+    assert.deepEqual(await s.client.flush({ now: true }), [])
+    const line = await s.client.pending()
+    assert.equal(line.length, 2)
+    assert.match(line[0]?.lastError ?? '', /unexpected answer/)
+  }
+  assert.equal(qty(), 0)
+})
