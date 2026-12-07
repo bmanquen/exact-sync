@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { createSync, type Session, type Storage } from './client.ts'
-import { defineChange, type StandardSchemaV1 } from './index.ts'
+import { defineChange, defineQuery, on, type KindDef, type StandardSchemaV1 } from './index.ts'
 import { createTestSync } from './testing/index.ts'
 import { nodeStorage } from './testing/storage.ts'
 
@@ -124,10 +124,10 @@ test('a close that fails after a committed enqueue still reports it saved', asyn
 test('an old outbox schema is upgraded in place, keeping its rows and seq', async (t) => {
   const s = setup(t)
   await s.client().enqueue(adjust({ itemId: 'a', delta: 1 }))
-  // Turn the file back into schema 1: the outbox before retry_at, attempts, last_error and stuck_since.
+  // Turn the file back into schema 1: the outbox before retry_at, attempts, last_error and stuck_since, and no seen or sent.
   const db = new DatabaseSync(join(s.dir, 'data/sync.db'))
   db.exec(`ALTER TABLE outbox DROP COLUMN retry_at; ALTER TABLE outbox DROP COLUMN attempts; ALTER TABLE outbox DROP COLUMN last_error;
-    ALTER TABLE outbox DROP COLUMN stuck_since;
+    ALTER TABLE outbox DROP COLUMN stuck_since; DROP TABLE seen; DROP TABLE sent;
     UPDATE meta SET value = '1' WHERE key = 'schema'`)
   db.close()
   await s.client().enqueue(adjust({ itemId: 'b', delta: 1 }))
@@ -135,7 +135,8 @@ test('an old outbox schema is upgraded in place, keeping its rows and seq', asyn
     { seq: 1, attempts: 0, retry_at: null, last_error: null, stuck_since: null },
     { seq: 2, attempts: 0, retry_at: null, last_error: null, stuck_since: null },
   ])
-  assert.equal(s.read("SELECT value FROM meta WHERE key = 'schema'")[0].value, '3')
+  assert.equal(s.read("SELECT value FROM meta WHERE key = 'schema'")[0].value, '4')
+  assert.deepEqual(s.read('SELECT * FROM seen'), [])
 })
 
 test('storage codes agent and unsupported say there is no device database', async (t) => {
@@ -319,8 +320,8 @@ test('overlapping flushes run one at a time: the line is posted once and both ca
 
 test("the flush request carries Exact's 30 s deadline, so a server that never answers ends as a Timeout", async (t) => {
   const s = setup(t)
-  const inits: (RequestInit & { exactTimeout?: number })[] = []
-  const send = async (_url: string, init: RequestInit & { exactTimeout?: number }) => (inits.push(init), Response.json({ results: [] }))
+  const inits: ((RequestInit & { exactTimeout?: number }) | undefined)[] = []
+  const send = async (_url: string, init?: RequestInit & { exactTimeout?: number }) => (inits.push(init), Response.json({ results: [] }))
   const client = createSync({ storage: s.storage, db: 'app:/data/sync.db', url: '/api', kinds: [adjust], session: () => ({ user: 'alex', headers: {} }), fetch: send })
   await client.enqueue(adjust({ itemId: 'a', delta: 1 }))
   await client.flush()
@@ -339,4 +340,34 @@ test("an answer that doesn't line up with the request deletes nothing and backs 
     assert.match(line[0]?.lastError ?? '', /unexpected answer/)
   }
   assert.equal(qty(), 0)
+})
+
+test('after an app update, a change saved under the old version still shows, upgraded through from', async (t) => {
+  const s = setup(t)
+  const rows: StandardSchemaV1<{ id: string; qty: number }[]> = { '~standard': { version: 1, vendor: 'test', validate: (v: any) => ({ value: v }) } }
+  const stock = defineQuery('stock', { params: rows, rows, fetch: async (_params, ctx) => (await ctx.fetch(`${ctx.url}/stock`)).json() })
+  const v1 = defineChange('stock.count', 1, {
+    payload: ints,
+    optimistic: (c) => [on(stock, [], (r) => r.map((l) => ({ ...l, qty: l.qty + c.delta })))],
+    apply: () => {},
+  })
+  const by: StandardSchemaV1<{ by: number }> = { '~standard': { version: 1, vendor: 'test', validate: (v: any) => ({ value: v }) } }
+  const v2 = defineChange('stock.count', 2, {
+    payload: by,
+    optimistic: (c) => [on(stock, [], (r) => r.map((l) => ({ ...l, qty: l.qty + c.by })))],
+    apply: () => {},
+    from: { 1: (old: { delta: number }) => ({ by: old.delta * 10 }) },
+  })
+  const offline = async () => Promise.reject(Object.assign(new Error('down'), { name: 'FetchError', kind: 'Network' }))
+  const online = async () => Response.json([{ id: 'milk', qty: 1 }])
+  const make = (kinds: KindDef[], fetch: () => Promise<Response> = offline) =>
+    createSync({ storage: s.storage, db: 'app:/data/sync.db', url: 'http://api.test', kinds, session: () => ({ user: 'alex', headers: {} }), fetch })
+  await make([v1], online).load(stock, [])
+  await make([v1]).enqueue(v1({ itemId: 'milk', delta: 2 }))
+  assert.deepEqual(await make([v1]).view(stock, []), [{ id: 'milk', qty: 3 }])
+  assert.deepEqual(await make([v2]).view(stock, []), [{ id: 'milk', qty: 21 }])
+  assert.deepEqual(await make([v2]).load(stock, []), [{ id: 'milk', qty: 21 }], 'offline, load falls back the same way')
+  const none: StandardSchemaV1<{ id: string; qty: number }[]> = { '~standard': { version: 1, vendor: 'test', validate: () => ({ issues: [{ message: 'new shape' }] }) } }
+  const reshaped = defineQuery('stock', { params: rows, rows: none, fetch: stock.fetch })
+  assert.equal(await make([v2]).view(reshaped, []), undefined, "a saved answer this build's rows reject counts as nothing saved")
 })

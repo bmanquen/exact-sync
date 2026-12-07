@@ -1,4 +1,5 @@
 // exact-sync: shared definitions, imported by both the app and the server. See README.md for the design.
+import { checkRows } from './rows.ts'
 
 /** The Standard Schema interface (https://standardschema.dev), copied so the package has no runtime dependencies. Zod, Valibot and ArkType implement it. */
 export interface StandardSchemaV1<Input = unknown, Output = Input> {
@@ -41,19 +42,27 @@ export interface SyncTx extends AdapterTx {
 export interface FetchContext {
   url: string
   headers: Record<string, string>
-  fetch: typeof globalThis.fetch
+  fetch: Fetch
 }
+/** The fetch the client uses: the platform's, or a fake in tests. `exactTimeout` is Exact's own deadline. */
+export type Fetch = (url: string, init?: RequestInit & { exactTimeout?: number }) => Promise<Response>
 
 /** A read: the app's own REST GET, named and typed once (D13). */
 export interface Query<Params, Rows> {
   readonly name: string
   readonly params: StandardSchemaV1<unknown, Params>
+  /** Checks every answer, and every saved answer the client reads back. */
+  readonly rows: StandardSchemaV1<unknown, Rows>
+  /** The answer as the server sent it, before `rows` checks it: what the client saves. */
+  readonly read: (params: Params, ctx: FetchContext) => Promise<unknown>
   readonly fetch: (params: Params, ctx: FetchContext) => Promise<Rows>
 }
 /** Any query, as a list such as `queries` holds it. Its `fetch` takes `never`, so nothing can call it unchecked. */
 export interface SomeQuery {
   readonly name: string
   readonly params: StandardSchemaV1
+  readonly rows: StandardSchemaV1
+  readonly read: (params: never, ctx: FetchContext) => Promise<unknown>
   readonly fetch: (params: never, ctx: FetchContext) => Promise<unknown>
 }
 
@@ -62,30 +71,31 @@ export function defineQuery<S extends StandardSchemaV1, R extends StandardSchema
   name: string,
   def: { params: S; get: (params: StandardSchemaV1.InferOutput<S>) => string; rows: R },
 ): Query<StandardSchemaV1.InferOutput<S>, StandardSchemaV1.InferOutput<R>>
-/** The escape hatch: any read, written by the app. */
-export function defineQuery<S extends StandardSchemaV1, Rows>(
+/** The escape hatch: any read, written by the app. Its answer is still checked against `rows`. */
+export function defineQuery<S extends StandardSchemaV1, R extends StandardSchemaV1>(
   name: string,
-  def: { params: S; fetch: (params: StandardSchemaV1.InferOutput<S>, ctx?: FetchContext) => Promise<Rows> },
-): Query<StandardSchemaV1.InferOutput<S>, Rows>
+  def: { params: S; rows: R; fetch: (params: StandardSchemaV1.InferOutput<S>, ctx: FetchContext) => Promise<StandardSchemaV1.InferInput<R>> },
+): Query<StandardSchemaV1.InferOutput<S>, StandardSchemaV1.InferOutput<R>>
 export function defineQuery(
   name: string,
-  def: { params: StandardSchemaV1; get: (params: unknown) => string; rows: StandardSchemaV1 } | { params: StandardSchemaV1; fetch: (params: unknown, ctx?: FetchContext) => Promise<unknown> },
+  def:
+    | { params: StandardSchemaV1; get: (params: unknown) => string; rows: StandardSchemaV1 }
+    | { params: StandardSchemaV1; rows: StandardSchemaV1; fetch: (params: unknown, ctx: FetchContext) => Promise<unknown> },
 ): SomeQuery {
-  if ('fetch' in def) return { name, params: def.params, fetch: def.fetch }
-  const { get, rows } = def
-  const fetch = async (params: unknown, ctx?: FetchContext) => {
-    if (!ctx) throw new Error(`query ${name}: call it through the sync client, which knows the server's URL`)
-    // Trim and join, not new URL(path, base), which would drop a base path like /api.
-    const res = await ctx.fetch(`${ctx.url.replace(/\/+$/, '')}/${get(params).replace(/^\/+/, '')}`, { headers: ctx.headers })
-    if (!res.ok) throw Object.assign(new Error(`query ${name}: the server answered ${res.status}`), { status: res.status })
-    const body = await res.json().catch(() => {
-      throw Object.assign(new Error(`query ${name}: the server answered ${res.status} but not JSON`), { status: res.status })
-    })
-    const checked = await rows['~standard'].validate(body)
-    if (checked.issues) throw new Error(`query ${name}: the server's answer doesn't match rows: ${checked.issues[0]?.message ?? 'invalid'}`)
-    return checked.value
-  }
-  return { name, params: def.params, fetch }
+  const { rows } = def
+  const read = 'fetch' in def ? def.fetch : getter(name, def.get)
+  const fetch = async (params: unknown, ctx: FetchContext) => checkRows(name, rows, await read(params, ctx))
+  return { name, params: def.params, rows, read, fetch }
+}
+
+const getter = (name: string, get: (params: unknown) => string) => async (params: unknown, ctx?: FetchContext): Promise<unknown> => {
+  if (!ctx) throw new Error(`query ${name}: call it through the sync client, which knows the server's URL`)
+  // Trim and join, not new URL(path, base), which would drop a base path like /api.
+  const res = await ctx.fetch(`${ctx.url.replace(/\/+$/, '')}/${get(params).replace(/^\/+/, '')}`, { headers: ctx.headers })
+  if (!res.ok) throw Object.assign(new Error(`query ${name}: the server answered ${res.status}`), { status: res.status })
+  return res.json().catch(() => {
+    throw Object.assign(new Error(`query ${name}: the server answered ${res.status} but not JSON`), { status: res.status })
+  })
 }
 
 /** One saved answer a change alters on screen now, and how. */
@@ -98,7 +108,7 @@ export interface Optimistic<Params, Rows> {
 export interface SomeOptimistic {
   readonly query: SomeQuery
   readonly params: unknown
-  readonly update: (rows: never) => unknown
+  update(rows: unknown): unknown
 }
 
 /** For `optimistic`: `params` and `rows` are typed from the query. */
@@ -134,7 +144,8 @@ export interface KindDef {
   readonly kind: string
   readonly version: number
   readonly payload: StandardSchemaV1
-  // A method, so a kind's typed `apply` fits; the server calls it only with a payload its schema checked.
+  // Methods, so a kind's typed functions fit; the library calls them only with a payload its schema checked.
+  optimistic(change: unknown): readonly SomeOptimistic[]
   apply(tx: SyncTx, change: unknown, ctx: { user: string }): unknown
   readonly from: { readonly [version: number]: Upgrade }
 }
