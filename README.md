@@ -78,8 +78,10 @@ Client (`exact-sync/client`), called from the app's sources:
 - A `seen` table holds the server's last answers, and `view` returns them with the signed-in
   user's waiting changes on top, each run through its kind's `optimistic` (older versions upgraded
   through `from`). `load(query, params)` flushes, fetches, saves and returns that view; when the
-  fetch fails, it returns the saved answer with the changes on top instead. Saved answers are
-  checked against `rows` when read back. Sign-out wipes the outbox and `seen`. The library migrates its own tables on the device.
+  fetch fails, it returns the saved answer with the changes on top instead. The answer is saved as
+  the server sent it and checked against `rows` when read back, so a `rows` schema may transform
+  it. A change the server has confirmed stays on top of the saved answers it touches until a fresh
+  answer replaces them. Sign-out wipes the outbox and `seen`. The library migrates its own tables on the device.
 
 Protocol: `POST /changes` with `{ v: 1, clientId, changes: [{ id, seq, userId, kind, payload }] }` answers
 `{ results: [{ id, ok, error?, retry? }] }`, in order, stopping at the first `retry`. `clientId` is

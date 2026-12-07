@@ -193,8 +193,93 @@ test('wipe clears saved answers with the outbox', async (t) => {
   await s.client.load(stock, s1)
   await s.client.remember('custom', { note: 'hi' })
   assert.deepEqual(await s.client.view('custom'), { note: 'hi' })
+  await assert.rejects(s.client.remember('custom', undefined), /remember custom: undefined can't be saved as JSON/)
   await s.client.wipe()
   assert.equal(await s.client.view('custom'), undefined)
   s.network.off()
   await assert.rejects(s.client.load(stock, s1), { name: 'FetchError', kind: 'Network' })
+})
+
+test('a change the server confirmed stays on screen until a fresh answer includes it, and is never counted twice', async (t) => {
+  const { s, answer, server } = reads(t)
+  await s.client.load(stock, s1)
+  await s.client.enqueue(count({ storeId: 's1', itemId: 'milk', delta: 2 }))
+  await s.client.flush()
+  assert.deepEqual(await s.client.pending(), [])
+  assert.deepEqual(await s.client.view(stock, s1), [{ id: 'eggs', qty: 5 }, { id: 'milk', qty: 4 }], 'after a send')
+
+  await s.client.enqueue(count({ storeId: 's1', itemId: 'milk', delta: 1 }))
+  answer.broken = true
+  assert.deepEqual(await s.client.load(stock, s1), [{ id: 'eggs', qty: 5 }, { id: 'milk', qty: 5 }], "load sent it, then its GET failed")
+
+  answer.broken = false
+  const screen = await s.client.load(stock, s1)
+  assert.deepEqual(screen, [{ id: 'eggs', qty: 5 }, { id: 'milk', qty: 5 }])
+  assert.deepEqual(screen, await server())
+})
+
+test('a rows schema that transforms the answer reads back from the saved answer', async (t) => {
+  type Dated = { id: string; at: Date; qty: number }
+  const dated: StandardSchemaV1<unknown, Dated[]> = {
+    '~standard': {
+      version: 1,
+      vendor: 'test',
+      validate: (v: any) =>
+        Array.isArray(v) && v.every((l) => typeof l?.at === 'string') ? { value: v.map((l) => ({ ...l, at: new Date(l.at) })) } : { issues: [{ message: 'at must be a string' }] },
+    },
+  }
+  const log = defineQuery('log', { params: anything<{ storeId: string }>(), get: () => '/log', rows: dated })
+  const bump = defineChange('log.bump', 1, {
+    payload: anything<{ storeId: string }>(),
+    optimistic: (c) => [on(log, { storeId: c.storeId }, (rows) => rows.map((l) => ({ ...l, qty: l.qty + 1 })))],
+    apply: () => {},
+  })
+  const s = createTestSync({ kinds: [bump], routes: { '/log': () => Response.json([{ id: 'a', at: '2026-12-07T00:00:00.000Z', qty: 1 }]) } })
+  t.after(() => s.close())
+  const at = new Date('2026-12-07T00:00:00.000Z')
+  assert.deepEqual(await s.client.load(log, { storeId: 's1' }), [{ id: 'a', at, qty: 1 }])
+  s.network.off()
+  await s.client.enqueue(bump({ storeId: 's1' }))
+  assert.deepEqual(await s.client.load(log, { storeId: 's1' }), [{ id: 'a', at, qty: 2 }])
+})
+
+test('params a schema fills in find the same saved answer as the optimistic that names them', async (t) => {
+  const filled: StandardSchemaV1<{ storeId: string; aisle?: string }, { storeId: string; aisle: string }> = {
+    '~standard': { version: 1, vendor: 'test', validate: (v: any) => ({ value: { aisle: 'all', ...v } }) },
+  }
+  const shelf = defineQuery('shelf', { params: filled, get: () => '/stores/s1/stock', rows: lines })
+  const put = defineChange('shelf.put', 1, {
+    payload: anything<{ delta: number }>(),
+    optimistic: (c) => [on(shelf, { storeId: 's1', aisle: 'all' }, (rows) => rows.map((l) => ({ ...l, qty: l.qty + c.delta })))],
+    apply: () => {},
+  })
+  const s = createTestSync({ kinds: [put], routes: { '/stores/s1/stock': () => Response.json([{ id: 'milk', qty: 1 }]) } })
+  t.after(() => s.close())
+  const fromTheScreen: any = { storeId: 's1' }
+  await s.client.load(shelf, fromTheScreen)
+  s.network.off()
+  await s.client.enqueue(put({ delta: 9 }))
+  assert.deepEqual(await s.client.load(shelf, fromTheScreen), [{ id: 'milk', qty: 10 }])
+  assert.deepEqual(await s.client.view(shelf, fromTheScreen), [{ id: 'milk', qty: 10 }])
+})
+
+test('with two versions of a kind listed in any order, the newest one shows and applies its changes', async (t) => {
+  const twice = (version: 1 | 2) =>
+    defineChange('stock.twice', version, {
+      payload: anything<{ storeId: string; itemId: string; delta: number }>(),
+      optimistic: (c) => [on(stock, { storeId: c.storeId, aisle: 'all' }, (rows) => rows.map((l) => (l.id === c.itemId ? { ...l, qty: l.qty + c.delta * version } : l)))],
+      apply: async (tx, c) => tx.run('UPDATE stock SET qty = qty + ? WHERE id = ?', [c.delta * version, c.itemId]),
+      from: { 1: (old: unknown) => old },
+    })
+  const [v1, v2] = [twice(1), twice(2)]
+  const s = createTestSync({ kinds: [v2, v1], routes: { '/stores/s1/stock': (_req, { db }) => Response.json(db.prepare('SELECT id, qty FROM stock ORDER BY id').all()) } })
+  s.server.db.exec("CREATE TABLE stock (id TEXT PRIMARY KEY, qty INTEGER); INSERT INTO stock VALUES ('milk', 2)")
+  t.after(() => s.close())
+  await s.client.load(stock, s1)
+  s.network.off()
+  await s.client.enqueue(v2({ storeId: 's1', itemId: 'milk', delta: 1 }))
+  assert.deepEqual(await s.client.view(stock, s1), [{ id: 'milk', qty: 4 }])
+  s.network.on()
+  assert.deepEqual(await s.client.load(stock, s1), [{ id: 'milk', qty: 4 }])
+  assert.deepEqual(await s.client.pending(), [])
 })

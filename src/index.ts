@@ -1,4 +1,5 @@
 // exact-sync: shared definitions, imported by both the app and the server. See README.md for the design.
+import { checkRows } from './rows.ts'
 
 /** The Standard Schema interface (https://standardschema.dev), copied so the package has no runtime dependencies. Zod, Valibot and ArkType implement it. */
 export interface StandardSchemaV1<Input = unknown, Output = Input> {
@@ -52,6 +53,8 @@ export interface Query<Params, Rows> {
   readonly params: StandardSchemaV1<unknown, Params>
   /** Checks every answer, and every saved answer the client reads back. */
   readonly rows: StandardSchemaV1<unknown, Rows>
+  /** The answer as the server sent it, before `rows` checks it: what the client saves. */
+  readonly read: (params: Params, ctx: FetchContext) => Promise<unknown>
   readonly fetch: (params: Params, ctx: FetchContext) => Promise<Rows>
 }
 /** Any query, as a list such as `queries` holds it. Its `fetch` takes `never`, so nothing can call it unchecked. */
@@ -59,6 +62,7 @@ export interface SomeQuery {
   readonly name: string
   readonly params: StandardSchemaV1
   readonly rows: StandardSchemaV1
+  readonly read: (params: never, ctx: FetchContext) => Promise<unknown>
   readonly fetch: (params: never, ctx: FetchContext) => Promise<unknown>
 }
 
@@ -80,12 +84,8 @@ export function defineQuery(
 ): SomeQuery {
   const { rows } = def
   const read = 'fetch' in def ? def.fetch : getter(name, def.get)
-  const fetch = async (params: unknown, ctx: FetchContext) => {
-    const checked = await rows['~standard'].validate(await read(params, ctx))
-    if (checked.issues) throw new Error(`query ${name}: the server's answer doesn't match rows: ${checked.issues[0]?.message ?? 'invalid'}`)
-    return checked.value
-  }
-  return { name, params: def.params, rows, fetch }
+  const fetch = async (params: unknown, ctx: FetchContext) => checkRows(name, rows, await read(params, ctx))
+  return { name, params: def.params, rows, read, fetch }
 }
 
 const getter = (name: string, get: (params: unknown) => string) => async (params: unknown, ctx?: FetchContext): Promise<unknown> => {

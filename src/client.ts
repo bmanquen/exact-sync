@@ -1,8 +1,9 @@
 // exact-sync/client: the device side, called from the app's sources (D5): the outbox, enqueue, the
 // install's clientId and each user's seq (D20) (#4), flush with backoff (#5), and reads over saved answers (#7). Exact sources are #21.
 import { isObject } from './guards.ts'
-import type { Change, Fetch, KindDef, Query, StandardSchemaV1 } from './index.ts'
-import { upgrade } from './upgrade.ts'
+import type { Change, Fetch, KindDef, Optimistic, Query, SomeOptimistic, StandardSchemaV1 } from './index.ts'
+import { checkRows } from './rows.ts'
+import { newestByKind, upgrade } from './upgrade.ts'
 
 type SQLValue = null | bigint | number | string | Uint8Array
 type Command = { sql: string; params?: SQLValue[] }
@@ -45,7 +46,10 @@ const migrations: ((clientId: string) => Command[])[] = [
   () => ['retry_at INTEGER', 'attempts INTEGER NOT NULL DEFAULT 0', 'last_error TEXT'].map((column) => ({ sql: `ALTER TABLE outbox ADD COLUMN ${column}` })),
   // When the head of a line first failed, for "can't send since 9:00" (D12).
   () => [{ sql: 'ALTER TABLE outbox ADD COLUMN stuck_since INTEGER' }],
-  () => [{ sql: 'CREATE TABLE seen (key TEXT PRIMARY KEY, value TEXT NOT NULL)' }],
+  () => [
+    { sql: 'CREATE TABLE seen (key TEXT PRIMARY KEY, value TEXT NOT NULL)' },
+    { sql: 'CREATE TABLE sent (id INTEGER PRIMARY KEY, key TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL)' },
+  ],
 ]
 
 /** A change waiting on the device. Times are Unix ms; `stuckSince` is set once the server failed it. */
@@ -113,7 +117,14 @@ const flushes = new Map<string, Promise<unknown>>()
 /** Cheap to make on every source call: it holds no connection, and clients on one file share a queue. */
 export function createSync({ storage, db: path, url, kinds, session, fetch: send = globalThis.fetch }: SyncOptions) {
   const byName = new Map(kinds.map((def) => [`${def.kind}@${def.version}`, def]))
-  const newest = new Map(kinds.map((def) => [def.kind, def]))
+  const newest = newestByKind(kinds)
+
+  const shown = async (kind: unknown, payload: unknown): Promise<readonly SomeOptimistic[]> => {
+    const change = upgrade(newest, String(kind), JSON.parse(String(payload)))
+    if (!change) return []
+    const checked = await change.def.payload['~standard'].validate(change.value)
+    return checked.issues ? [] : change.def.optimistic(checked.value)
+  }
 
   const use = <T>(work: (db: Database) => Promise<T>): Promise<T> => {
     const run = (queues.get(path) ?? Promise.resolve()).then(async () => {
@@ -227,6 +238,17 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
         }
         answered.push(...done)
         const commands: Command[] = done.map(({ id }) => ({ sql: 'DELETE FROM outbox WHERE id = ?', params: [id] }))
+        for (const [i, { ok }] of done.entries()) {
+          const [, , kind, payload] = rows[i]
+          if (ok)
+            for (const o of await shown(kind, payload)) {
+              const key = keyOf(o.query, o.params)
+              commands.push({
+                sql: 'INSERT INTO sent (key, kind, payload) SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM seen WHERE key = ?)',
+                params: [key, String(kind), String(payload), key],
+              })
+            }
+        }
         const stuck = rows.at(done.length)
         if (stuck) {
           const r = results[done.length]
@@ -242,47 +264,54 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
     return run
   }
 
-  /** Saves a server answer in `seen` under `key`, replacing the last one. */
-  const remember = (key: string, value: unknown) =>
-    use((db) => db.execute('INSERT OR REPLACE INTO seen VALUES (?, ?)', [key, JSON.stringify(value)])).then(() => {})
+  /** Saves a server answer in `seen` under `key`, replacing the last one and the changes confirmed since it. */
+  const remember = async (key: string, value: unknown) => {
+    const json = JSON.stringify(value)
+    if (json === undefined) throw new Error(`remember ${key}: ${typeof value} can't be saved as JSON`)
+    await use((db) =>
+      db.transaction([
+        { sql: 'DELETE FROM sent WHERE key = ?', params: [key] },
+        { sql: 'INSERT OR REPLACE INTO seen VALUES (?, ?)', params: [key, json] },
+      ]),
+    )
+  }
 
-  const overlaid = async (key: string, check: (rows: unknown) => Promise<StandardSchemaV1.Result<unknown>>) => {
+  const overlay = async (key: string) => {
     const s = await session()
-    const [saved, line] = await use(async (db) => [
+    const [saved, sent, line] = await use(async (db) => [
       (await db.query('SELECT value FROM seen WHERE key = ?', [key])).rows[0],
+      (await db.query('SELECT kind, payload FROM sent WHERE key = ? ORDER BY id', [key])).rows,
       s ? (await db.query('SELECT kind, payload FROM outbox WHERE user_id = ? ORDER BY seq', [s.user])).rows : [],
     ])
     if (!saved) return undefined
-    const base = await check(JSON.parse(String(saved[0])))
-    if (base.issues) return undefined
-    let rows = base.value
-    for (const [kind, payload] of line) {
-      const change = upgrade(newest, String(kind), JSON.parse(String(payload)))
-      if (!change) continue
-      const checked = await change.def.payload['~standard'].validate(change.value)
-      if (checked.issues) continue
-      for (const o of change.def.optimistic(checked.value)) if (keyOf(o.query, o.params) === key) rows = o.update(rows)
-    }
-    return { rows }
-  }
-
-  const viewQuery = async <Params, Rows>(query: Pick<Query<Params, Rows>, 'name' | 'rows'>, params: Params): Promise<Rows | undefined> => {
-    const check = async (rows: unknown) => query.rows['~standard'].validate(rows)
-    const view = await overlaid(keyOf(query, params), check)
-    if (!view) return undefined
-    const checked = await check(view.rows)
-    if (checked.issues)
-      throw new Error(`${query.name}: the saved answer with waiting changes on top doesn't match rows (${checked.issues[0]?.message ?? 'invalid'}); check the optimistic of the kinds that change it`)
-    return checked.value
+    const updates: SomeOptimistic[] = []
+    for (const [kind, payload] of [...sent, ...line]) for (const o of await shown(kind, payload)) if (keyOf(o.query, o.params) === key) updates.push(o)
+    return { saved: JSON.parse(String(saved[0])), updates }
   }
 
   /** A saved answer with the signed-in user's waiting changes on top, or undefined when nothing is saved. */
   function view<Params, Rows>(query: Query<Params, Rows>, params: Params): Promise<Rows | undefined>
   /** The low-level form (D13): the answer `remember` saved under `key`, unchecked, with waiting changes on top. */
   function view(key: string): Promise<unknown>
-  function view(target: string | Pick<Query<unknown, unknown>, 'name' | 'rows'>, params?: unknown): Promise<unknown> {
-    if (typeof target !== 'string') return viewQuery(target, params)
-    return overlaid(target, async (value) => ({ value })).then((v) => v?.rows)
+  async function view<Params, Rows>(target: string | Query<Params, Rows>, params?: Params): Promise<unknown> {
+    if (typeof target !== 'string') return viewChecked(target, await checkParams(target, params))
+    const found = await overlay(target)
+    return found?.updates.reduce((rows: unknown, o) => o.update(rows), found.saved)
+  }
+
+  const checkParams = async <Params>(query: Query<Params, unknown>, params: unknown): Promise<Params> => {
+    const checked = await query.params['~standard'].validate(params)
+    if (checked.issues) throw new Error(`${query.name}: invalid params: ${checked.issues.map((i) => i.message).join('; ')}`)
+    return checked.value
+  }
+
+  const viewChecked = async <Params, Rows>(query: Query<Params, Rows>, params: Params): Promise<Rows | undefined> => {
+    const found = await overlay(keyOf(query, params))
+    if (!found) return undefined
+    const base = await query.rows['~standard'].validate(found.saved)
+    if (base.issues) return undefined
+    const onQuery = (o: SomeOptimistic): o is Optimistic<Params, Rows> => o.query === query
+    return found.updates.filter(onQuery).reduce((rows, o) => o.update(rows), base.value)
   }
 
   return {
@@ -292,19 +321,20 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
      * match `rows`), it returns the saved answer instead, and throws the fetch's error if there is none.
      */
     async load<Params, Rows>(query: Query<Params, Rows>, params: Params): Promise<Rows> {
-      const checked = await query.params['~standard'].validate(params)
-      if (checked.issues) throw new Error(`${query.name}: invalid params: ${checked.issues.map((i) => i.message).join('; ')}`)
+      const checked = await checkParams(query, params)
       await flush()
       const s = await session()
       let failed: { error: unknown } | undefined
       try {
-        await remember(keyOf(query, params), await query.fetch(checked.value, { url, headers: s?.headers ?? {}, fetch: send }))
+        const answer = await query.read(checked, { url, headers: s?.headers ?? {}, fetch: send })
+        await checkRows(query.name, query.rows, answer)
+        await remember(keyOf(query, checked), answer)
       } catch (error) {
         failed = { error }
       }
-      const rows = await viewQuery(query, params)
+      const rows = await viewChecked(query, checked)
       if (rows !== undefined) return rows
-      throw failed ? failed.error : new Error(`${query.name}: the saved answer doesn't match rows`)
+      throw failed ? failed.error : new Error(`query ${query.name}: the saved answer doesn't match rows`)
     },
 
     view,
@@ -349,6 +379,7 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
         db.transaction([
           { sql: 'DELETE FROM outbox' },
           { sql: 'DELETE FROM seen' },
+          { sql: 'DELETE FROM sent' },
           { sql: 'DELETE FROM counters' },
           { sql: "UPDATE meta SET value = ? WHERE key = 'clientId'", params: [crypto.randomUUID()] },
         ]),

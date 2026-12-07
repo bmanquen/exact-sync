@@ -1,7 +1,7 @@
 import { isObject } from './guards.ts'
 import type { AdapterTx, KindDef, Row, SqlParam, StandardSchemaV1, SyncTx } from './index.ts'
 import { Refusal } from './refuse.ts'
-import { upgrade } from './upgrade.ts'
+import { newestByKind, upgrade } from './upgrade.ts'
 
 /**
  * The database adapter (D2). `transaction` commits when `fn` resolves and rolls back when it throws;
@@ -70,7 +70,7 @@ export async function applyChanges(
     return { id: c.id, seq: c.seq, kind: c.kind, payload: c.payload }
   })
 
-  const byName = new Map(kinds.map((k) => [k.kind, k]))
+  const byName = newestByKind(kinds)
   const results: ChangeResult[] = []
   for (const change of changes) {
     const result = await applyOne(db, byName, clientId, user, change)

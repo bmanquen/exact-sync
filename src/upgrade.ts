@@ -13,3 +13,5 @@ export function upgrade(byName: Map<string, KindDef>, kind: string, payload: unk
   }
   return { def, value }
 }
+
+export const newestByKind = (kinds: readonly KindDef[]) => new Map([...kinds].sort((a, b) => a.version - b.version).map((def) => [def.kind, def]))

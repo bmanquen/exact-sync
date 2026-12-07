@@ -124,10 +124,10 @@ test('a close that fails after a committed enqueue still reports it saved', asyn
 test('an old outbox schema is upgraded in place, keeping its rows and seq', async (t) => {
   const s = setup(t)
   await s.client().enqueue(adjust({ itemId: 'a', delta: 1 }))
-  // Turn the file back into schema 1: the outbox before retry_at, attempts, last_error and stuck_since, and no seen.
+  // Turn the file back into schema 1: the outbox before retry_at, attempts, last_error and stuck_since, and no seen or sent.
   const db = new DatabaseSync(join(s.dir, 'data/sync.db'))
   db.exec(`ALTER TABLE outbox DROP COLUMN retry_at; ALTER TABLE outbox DROP COLUMN attempts; ALTER TABLE outbox DROP COLUMN last_error;
-    ALTER TABLE outbox DROP COLUMN stuck_since; DROP TABLE seen;
+    ALTER TABLE outbox DROP COLUMN stuck_since; DROP TABLE seen; DROP TABLE sent;
     UPDATE meta SET value = '1' WHERE key = 'schema'`)
   db.close()
   await s.client().enqueue(adjust({ itemId: 'b', delta: 1 }))
