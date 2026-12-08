@@ -61,6 +61,16 @@ Shared definitions, imported by the app and the server:
 
 Client (`exact-sync/client`), called from the app's sources:
 
+- `exactSync({ url, session, queries, changes, db?, fetch? })` writes the app's Exact sources.
+  Each query becomes a resource source under the app's name for it (`stock(params)` → the saved
+  answer with waiting changes on top), and each change a mutation source (`adjust(payload)` →
+  `{ ok, error }`: it saves the change and tries to send it, so a refusal is that tap's reply,
+  and offline it replies ok and the change waits). It adds `sync()`, which sends now and skips the
+  backoff wait, and `waiting()`. `session: (store) => ({ user, headers }) | null` reads the
+  sign-in from Exact's store, and each call brings its own `storage`. The app spreads
+  `sources` into its generated `Sources`, so a Contract shape that doesn't match fails `tsc`, and
+  writes its own literal `grants` (`net.fetch <url>`, `sqlite.open app:/data/sync.db`), since
+  Exact reads them only from constants in `app.ts`.
 - `createSync({ storage, db, url, kinds, session })`, made on each source call with that call's
   `storage` and `session: () => ({ user, headers }) | null`, then `enqueue`, `flush`, `pending`,
   `waiting`, `load`, `view` and `wipe`. `waiting()` is the signed-in user's line as

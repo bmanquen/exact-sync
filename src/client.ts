@@ -1,7 +1,7 @@
 // exact-sync/client: the device side, called from the app's sources (D5): the outbox, enqueue, the
-// install's clientId and each user's seq (D20) (#4), flush with backoff (#5), and reads over saved answers (#7). Exact sources are #21.
+// install's clientId and each user's seq (D20) (#4), flush with backoff (#5), reads over saved answers (#7), and the Exact sources (#21).
 import { isObject } from './guards.ts'
-import type { Change, Fetch, KindDef, Optimistic, Query, SomeOptimistic, StandardSchemaV1 } from './index.ts'
+import type { Change, ChangeDef, Fetch, KindDef, Optimistic, Query, SomeOptimistic, SomeQuery, StandardSchemaV1 } from './index.ts'
 import { checkRows } from './rows.ts'
 import { newestByKind, upgrade } from './upgrade.ts'
 
@@ -113,6 +113,7 @@ function explain(error: unknown) {
 // One queue per database file, shared by every client made for it: an open database locks its file (D6).
 const queues = new Map<string, Promise<unknown>>()
 const flushes = new Map<string, Promise<unknown>>()
+const tapsAwaiting = new Map<string, Result | undefined>()
 
 /** Cheap to make on every source call: it holds no connection, and clients on one file share a queue. */
 export function createSync({ storage, db: path, url, kinds, session, fetch: send = globalThis.fetch }: SyncOptions) {
@@ -257,6 +258,7 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
           commands.push(fail(String(stuck[0]), Number(stuck[5]), error))
         }
         await use((db) => db.transaction(commands))
+        for (const r of done) if (tapsAwaiting.has(r.id)) tapsAwaiting.set(r.id, r)
         if (stuck || rows.length < BATCH) return answered
       }
     })
@@ -388,3 +390,95 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
 }
 
 export type SyncClient = ReturnType<typeof createSync>
+
+export interface Store {
+  get(name: string): string | null
+}
+export interface Reply {
+  ok: boolean
+  error: string
+}
+export type Source<Args extends readonly unknown[], Answer> = (args: Args, store: Store, storage: Storage) => Promise<Answer>
+
+export interface ExactSyncOptions<Queries, Changes> {
+  url: string
+  session: (store: Store) => Session | Promise<Session>
+  queries: Queries
+  changes: Changes
+  db?: string
+  fetch?: Fetch
+}
+
+export type ExactSources<Queries, Changes> = {
+  [K in keyof Queries]: Queries[K] extends Query<infer Params, infer Rows> ? Source<readonly [Params], Rows> : never
+} & {
+  [K in keyof Changes]: Changes[K] extends ChangeDef<string, number, infer S> ? Source<readonly [StandardSchemaV1.InferInput<S>], Reply> : never
+} & {
+  sync: Source<readonly [], Reply>
+  waiting: Source<readonly [], Awaited<ReturnType<SyncClient['waiting']>>>
+}
+
+type Answerer = (source: string, args: readonly unknown[], store: Store, storage: Storage) => Promise<unknown>
+
+export function exactSync<const Queries extends Record<string, SomeQuery>, const Changes extends Record<string, KindDef>>(
+  options: ExactSyncOptions<Queries, Changes>,
+): { sources: ExactSources<Queries, Changes>; answer: Answerer }
+export function exactSync({
+  url,
+  session,
+  queries,
+  changes,
+  db = 'app:/data/sync.db',
+  fetch,
+}: ExactSyncOptions<Record<string, Query<unknown, unknown>>, Record<string, KindDef>>): { sources: object; answer: Answerer } {
+  const names = [...Object.keys(queries), ...Object.keys(changes)]
+  for (const name of names) {
+    if (name === 'sync' || name === 'waiting') throw new Error(`exactSync: "${name}" is the library's own source; give that query or change another name`)
+    if (names.indexOf(name) !== names.lastIndexOf(name)) throw new Error(`exactSync: "${name}" names both a query and a change; give one another name`)
+  }
+  const kinds = Object.values(changes)
+  const client = (store: Store, storage: Storage) => createSync({ storage, db, url, kinds, session: () => session(store), fetch })
+
+  const read =
+    (query: Query<unknown, unknown>): Source<readonly unknown[], unknown> =>
+    ([params], store, storage) =>
+      client(store, storage).load(query, params)
+
+  const write =
+    (def: KindDef): Source<readonly unknown[], Reply> =>
+    async ([payload], store, storage) => {
+      const sync = client(store, storage)
+      let id: string
+      try {
+        id = await sync.enqueue({ kind: `${def.kind}@${def.version}`, payload })
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      tapsAwaiting.set(id, undefined)
+      try {
+        await sync.flush().catch(() => [])
+        const answered = tapsAwaiting.get(id)
+        return answered && !answered.ok ? { ok: false, error: answered.error } : { ok: true, error: '' }
+      } finally {
+        tapsAwaiting.delete(id)
+      }
+    }
+
+  const sources: Record<string, Source<readonly unknown[], unknown>> = {
+    ...Object.fromEntries(Object.entries(queries).map(([name, query]) => [name, read(query)])),
+    ...Object.fromEntries(Object.entries(changes).map(([name, def]) => [name, write(def)])),
+    sync: async (_args, store, storage) => {
+      for (const r of await client(store, storage).flush({ now: true })) if (!r.ok) return { ok: false, error: r.error }
+      return { ok: true, error: '' }
+    },
+    waiting: (_args, store, storage) => client(store, storage).waiting(),
+  }
+
+  return {
+    sources,
+    answer: async (source, args, store, storage) => {
+      if (!Object.hasOwn(sources, source)) throw new Error(`exactSync: no source named "${source}"`)
+      return sources[source](args, store, storage)
+    },
+  }
+}
