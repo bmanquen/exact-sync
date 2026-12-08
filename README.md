@@ -113,3 +113,9 @@ Testing (`exact-sync/testing`): the real client and server in one process, with 
 
 Releases: 0.x on npm once Co-op Inventory runs on the library. 1.0 once the API is stable and
 there are adapters beyond SQLite.
+
+Each PR's title is a [Conventional Commit](https://www.conventionalcommits.org) (`feat: …`,
+`fix: …`, `feat!: …` for a breaking change), because the squash-merged title is the changelog line
+and decides the next version. release-please keeps a release PR open; merging it tags the version
+and publishes it to npm. Before 1.0, a breaking change or a feature raises the minor version and a fix
+the patch.
