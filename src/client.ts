@@ -266,8 +266,7 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
     return run
   }
 
-  /** Saves a server answer in `seen` under `key`, replacing the last one and the changes confirmed since it. */
-  const remember = async (key: string, value: unknown) => {
+  const save = async (key: string, value: unknown) => {
     const json = JSON.stringify(value)
     if (json === undefined) throw new Error(`remember ${key}: ${typeof value} can't be saved as JSON`)
     await use((db) =>
@@ -276,6 +275,16 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
         { sql: 'INSERT OR REPLACE INTO seen VALUES (?, ?)', params: [key, json] },
       ]),
     )
+  }
+
+  function remember<Params, Rows>(query: Query<Params, Rows>, params: Params, value: Rows): Promise<void>
+  /** The low-level form (D13): saves a server answer in `seen` under `key`, replacing the last one and the changes confirmed since it. */
+  function remember(key: string, value: unknown): Promise<void>
+  async function remember<Params, Rows>(target: string | Query<Params, Rows>, value: unknown, rows?: unknown): Promise<void> {
+    if (typeof target === 'string') return save(target, value)
+    const key = keyOf(target, await checkParams(target, value))
+    await checkRows(target.name, target.rows, rows)
+    return save(key, rows)
   }
 
   const overlay = async (key: string) => {
@@ -330,7 +339,7 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
       try {
         const answer = await query.read(checked, { url, headers: s?.headers ?? {}, fetch: send })
         await checkRows(query.name, query.rows, answer)
-        await remember(keyOf(query, checked), answer)
+        await save(keyOf(query, checked), answer)
       } catch (error) {
         failed = { error }
       }
@@ -342,25 +351,26 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
     view,
     remember,
 
-    /** Saves a change for the signed-in user with a device-made ID, and returns that ID. */
-    async enqueue(change: Change): Promise<string> {
+    /** Saves a change for the signed-in user with a device-made ID, or the `id` given, and returns that ID. */
+    async enqueue(change: Change, { id = crypto.randomUUID() }: { id?: string } = {}): Promise<string> {
+      if (typeof id !== 'string' || !id) throw new Error('enqueue: id must be a non-empty string')
       const def = byName.get(change.kind)
       if (!def) throw new Error(`enqueue: unknown kind "${change.kind}"; add its defineChange to kinds`)
       const checked: StandardSchemaV1.Result<unknown> = await def.payload['~standard'].validate(change.payload)
       if (checked.issues) throw new Error(`${change.kind}: invalid payload: ${checked.issues.map((i) => i.message).join('; ')}`)
       const s = await session()
       if (!s) throw new Error('enqueue: sign in to save changes')
-      const id = crypto.randomUUID()
       // The input payload, not the schema's output: the server validates it again with the same schema.
-      await use((db) =>
-        db.transaction([
+      await use(async (db) => {
+        if ((await db.query('SELECT 1 FROM outbox WHERE id = ?', [id])).rows.length) throw new Error(`enqueue: a change with ID ${id} is already waiting`)
+        await db.transaction([
           { sql: 'INSERT INTO counters VALUES (?, 1) ON CONFLICT (user_id) DO UPDATE SET seq = seq + 1', params: [s.user] },
           {
             sql: 'INSERT INTO outbox (seq, id, user_id, kind, payload) SELECT seq, ?, ?, ?, ? FROM counters WHERE user_id = ?',
             params: [id, s.user, change.kind, JSON.stringify(change.payload), s.user],
           },
-        ]),
-      )
+        ])
+      })
       return id
     },
 

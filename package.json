@@ -1,7 +1,9 @@
 {
   "name": "exact-sync",
   "version": "0.0.0",
-  "private": true,
+  "description": "Offline-first sync for Expo Exact apps that talk to their own backend.",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/bmanquen/exact-sync.git" },
   "type": "module",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },

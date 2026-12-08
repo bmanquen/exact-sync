@@ -116,6 +116,11 @@ export function on<Params, Rows>(query: Query<Params, Rows>, params: Params, upd
   return { query, params, update }
 }
 
+export interface ApplyContext {
+  user: string
+  id: string
+}
+
 /** What a kind's constructor returns, ready for `sync.enqueue`. `kind` is the wire name, e.g. `stock.adjust@1`. */
 export interface Change<Kind extends string = string, Payload = unknown> {
   readonly kind: Kind
@@ -130,7 +135,7 @@ export interface ChangeDef<Kind extends string = string, Version extends number 
   readonly payload: S
   // A function of the change, not an array of on(query, (c) => …): TypeScript can't infer `c` inside a nested call.
   readonly optimistic: (change: StandardSchemaV1.InferOutput<S>) => readonly SomeOptimistic[]
-  readonly apply: (tx: SyncTx, change: StandardSchemaV1.InferOutput<S>, ctx: { user: string }) => unknown
+  readonly apply: (tx: SyncTx, change: StandardSchemaV1.InferOutput<S>, ctx: ApplyContext) => unknown
   /** `from[n]` upgrades a version n payload to version n + 1 (D14). */
   readonly from: { readonly [version: number]: Upgrade }
 }
@@ -146,7 +151,7 @@ export interface KindDef {
   readonly payload: StandardSchemaV1
   // Methods, so a kind's typed functions fit; the library calls them only with a payload its schema checked.
   optimistic(change: unknown): readonly SomeOptimistic[]
-  apply(tx: SyncTx, change: unknown, ctx: { user: string }): unknown
+  apply(tx: SyncTx, change: unknown, ctx: ApplyContext): unknown
   readonly from: { readonly [version: number]: Upgrade }
 }
 
@@ -156,7 +161,7 @@ export function defineChange<const Kind extends string, const Version extends nu
   def: {
     payload: S
     optimistic?: (change: StandardSchemaV1.InferOutput<S>) => readonly SomeOptimistic[]
-    apply: (tx: SyncTx, change: StandardSchemaV1.InferOutput<S>, ctx: { user: string }) => unknown
+    apply: (tx: SyncTx, change: StandardSchemaV1.InferOutput<S>, ctx: ApplyContext) => unknown
     from?: { [version: number]: Upgrade }
   },
 ): ChangeDef<Kind, Version, S> {

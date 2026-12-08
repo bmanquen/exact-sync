@@ -74,7 +74,8 @@ Client (`exact-sync/client`), called from the app's sources:
 - `createSync({ storage, db, url, kinds, session })`, made on each source call with that call's
   `storage` and `session: () => ({ user, headers }) | null`, then `enqueue`, `flush`, `pending`,
   `waiting`, `load`, `view` and `wipe`. `waiting()` is the signed-in user's line as
-  `{ count, error, stuckSince }`, with `stuckSince` in Unix ms. `remember`/`view` by key are the low-level layer under `load`.
+  `{ count, error, stuckSince }`, with `stuckSince` in Unix ms. `remember(query, params, rows)` saves an answer the app made itself, such as a new store's empty
+  stock list. `remember`/`view` by key are the low-level layer under `load`.
 - One outbox on the device, sent oldest first, up to 100 per request. A change is deleted once
   the server applies or refuses it. A stuck change never gives up: it waits at the head of the
   line with exponential backoff (2s doubling to 5 min, ±20% jitter, `Retry-After` honored), kept
@@ -82,7 +83,9 @@ Client (`exact-sync/client`), called from the app's sources:
   before it, and `flush({ now: true })`, for launch and reconnect, skips the wait. No network
   doesn't grow the wait. A 4xx that resending can't fix (all but 401, 408, 425 and 429) waits for
   the next `flush({ now: true })`.
-- Change IDs are UUIDs made on the device, so new items need no ID swap. Each change remembers
+- Change IDs are UUIDs made on the device, so new items need no ID swap. `enqueue(change, { id })`
+  keeps an ID the app gives instead, such as a change moved in from the app's own outbox; an install
+  uses each ID once. Each change remembers
   its user, and `flush` sends only the signed-in user's changes. A 401 keeps everything and waits
   for a new token.
 - A `seen` table holds the server's last answers, and `view` returns them with the signed-in
@@ -101,7 +104,8 @@ answers `retry`.
 
 Server helper (`exact-sync/server`): `changesHandler({ db, kinds, user })` is the whole route. It
 applies each change once by its ID, recording the ID in the same transaction as `apply`, in the
-order the device made them. It reaches the database through a small adapter (`transaction`,
+order the device made them. `apply(tx, change, { user, id })` gets the change's ID, so an app can
+record it in its own history or skip a change an older endpoint already took. It reaches the database through a small adapter (`transaction`,
 `run`, `get`), and 0.x ships SQLite/libSQL only. In `apply`, `tx.get(sql, params, schema)` checks
 the row with a Standard Schema and types it; without a schema its columns are `unknown`. Params
 are SQL values (`SqlParam`). It creates its own tables, or with
