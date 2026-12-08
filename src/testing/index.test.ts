@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import { defineChange, defineQuery, on, refuse, type StandardSchemaV1 } from '../index.ts'
-import { createTestSync } from './index.ts'
+import { createSync, type Storage } from '../client.ts'
+import { defineChange, defineQuery, on, refuse, type KindDef, type StandardSchemaV1 } from '../index.ts'
+import { createTestSync, type TestSync } from './index.ts'
+import { nodeStorage } from './storage.ts'
 
 // oxlint-disable-next-line typescript/consistent-type-assertions -- a test schema that accepts any value as T
 const anything = <T>(): StandardSchemaV1<T> => ({ '~standard': { version: 1, vendor: 'test', validate: (value) => ({ value: value as T }) } })
@@ -282,4 +287,107 @@ test('with two versions of a kind listed in any order, the newest one shows and 
   s.network.on()
   assert.deepEqual(await s.client.load(stock, s1), [{ id: 'milk', qty: 4 }])
   assert.deepEqual(await s.client.pending(), [])
+})
+
+function crashing(storage: Storage) {
+  let at: RegExp | undefined
+  const wrapped: Storage = {
+    sqlite: {
+      async open(path) {
+        const db = await storage.sqlite.open(path)
+        const opened: Awaited<ReturnType<Storage['sqlite']['open']>> = {
+          query: (sql, params) => db.query(sql, params),
+          async execute(sql, params) {
+            if (at?.test(sql)) {
+              at = undefined
+              await db.close()
+              throw new Error('the app died')
+            }
+            return db.execute(sql, params)
+          },
+          async transaction(commands) {
+            await db.execute('BEGIN')
+            for (const { sql, params } of commands) await opened.execute(sql, params)
+            await db.execute('COMMIT')
+          },
+          close: () => db.close(),
+        }
+        return opened
+      },
+    },
+  }
+  return { storage: wrapped, dieBefore: (sql: RegExp) => void (at = sql) }
+}
+
+function device(t: { after(fn: () => void): void }, s: TestSync, kinds: KindDef[]) {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-sync-crash-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { storage, dieBefore } = crashing(nodeStorage(dir))
+  const start = () =>
+    createSync({ storage, db: 'app:/data/sync.db', url: 'http://exact-sync.test', kinds, session: () => ({ user: 'alex', headers: { authorization: 'Bearer alex' } }), fetch: s.fetch })
+  return { start, dieBefore }
+}
+
+test('restart mid-enqueue: the change is saved whole or not at all, so the next one is not stuck behind a gap', async (t) => {
+  const s = setup(t)
+  const d = device(t, s, [adjust])
+  d.dieBefore(/INSERT INTO outbox/)
+  await assert.rejects(d.start().enqueue(adjust({ itemId: 'milk', delta: 1 })), /the app died/)
+
+  const app = d.start()
+  assert.deepEqual(await app.pending(), [])
+  await app.enqueue(adjust({ itemId: 'milk', delta: 2 }))
+  await app.flush()
+  assert.equal(qty(s), 2)
+  assert.deepEqual(await app.pending(), [])
+})
+
+test("restart while saving the server's answer: the line stays whole, and each change shows and counts once", async (t) => {
+  const { s, server } = reads(t)
+  const d = device(t, s, [count])
+  let app = d.start()
+  await app.load(stock, s1)
+  await app.enqueue(count({ storeId: 's1', itemId: 'milk', delta: 1 }))
+  await app.enqueue(count({ storeId: 's1', itemId: 'milk', delta: 2 }))
+  d.dieBefore(/INSERT INTO sent/)
+  await assert.rejects(app.flush(), /the app died/)
+  assert.deepEqual(await server(), [{ id: 'eggs', qty: 5 }, { id: 'milk', qty: 5 }], 'the server applied both')
+
+  app = d.start()
+  assert.equal((await app.pending()).length, 2)
+  assert.deepEqual(await app.view(stock, s1), [{ id: 'eggs', qty: 5 }, { id: 'milk', qty: 5 }])
+  await app.flush()
+  assert.deepEqual(await app.pending(), [])
+  assert.deepEqual(await server(), [{ id: 'eggs', qty: 5 }, { id: 'milk', qty: 5 }], 'the resend is not counted again')
+  assert.deepEqual(await app.view(stock, s1), [{ id: 'eggs', qty: 5 }, { id: 'milk', qty: 5 }])
+})
+
+test("restart during the first launch's setup: the next launch sets up and saves as usual", async (t) => {
+  const s = setup(t)
+  const d = device(t, s, [adjust])
+  d.dieBefore(/ADD COLUMN stuck_since/)
+  await assert.rejects(d.start().enqueue(adjust({ itemId: 'milk', delta: 1 })), /the app died/)
+
+  const app = d.start()
+  await app.enqueue(adjust({ itemId: 'milk', delta: 3 }))
+  await app.flush()
+  assert.equal(qty(s), 3)
+})
+
+test('restart mid-wipe: the device is left as it was, so its waiting change survives and its next change still counts', async (t) => {
+  const s = setup(t)
+  const d = device(t, s, [adjust])
+  let app = d.start()
+  await app.enqueue(adjust({ itemId: 'milk', delta: 1 }))
+  await app.flush()
+  await app.enqueue(adjust({ itemId: 'milk', delta: 2 }))
+  d.dieBefore(/UPDATE meta SET value/)
+  await assert.rejects(app.wipe(), /the app died/)
+
+  app = d.start()
+  assert.equal((await app.pending()).length, 1)
+  await app.enqueue(adjust({ itemId: 'milk', delta: 5 }))
+  await app.flush()
+  assert.equal(qty(s), 8)
+  assert.deepEqual(await app.pending(), [])
 })
