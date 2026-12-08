@@ -55,6 +55,18 @@ test('an enqueue survives a restart, and seq keeps counting after deletes and re
   assert.equal(clientId(s), before, 'the install keeps its clientId')
 })
 
+test('enqueue keeps an ID the app gives it, and refuses one already waiting', async (t) => {
+  const s = setup(t)
+  assert.equal(await s.client().enqueue(adjust({ itemId: 'a', delta: 1 }), { id: 'old-tap-1' }), 'old-tap-1')
+  await assert.rejects(s.client().enqueue(adjust({ itemId: 'a', delta: 2 }), { id: 'old-tap-1' }), /old-tap-1 is already waiting/)
+  await assert.rejects(s.client().enqueue(adjust({ itemId: 'a', delta: 2 }), { id: '' }), /id must be a non-empty string/)
+  await s.client().enqueue(adjust({ itemId: 'a', delta: 3 }))
+  assert.deepEqual(
+    s.read('SELECT id, seq FROM outbox ORDER BY seq').map((r) => [r.id === 'old-tap-1', r.seq]),
+    [[true, 1], [false, 2]],
+  )
+})
+
 test('two users on one install get separate counts, which survive sign-out', async (t) => {
   const s = setup(t)
   await s.client().enqueue(adjust({ itemId: 'a', delta: 1 }))
@@ -391,6 +403,17 @@ const take = defineChange('shelf.take', 1, {
     if (!row || row.qty < c.n) throw refuse(`Only ${row?.qty ?? 0} left.`)
     await tx.run('UPDATE shelf SET qty = qty - ? WHERE id = ?', [c.n, c.itemId])
   },
+})
+
+test('remember with a query saves an answer view reads back by the same params, with waiting changes on top', async (t) => {
+  const s = setup(t)
+  const sync = createSync({ storage: s.storage, db: 'app:/data/sync.db', url: '/x', kinds: [take], session: () => ({ user: 'alex', headers: {} }) })
+  await sync.remember(shelf, { storeId: 's1' }, [{ id: 'beans', qty: 0 }])
+  await sync.enqueue(take({ itemId: 'beans', n: -3 }))
+  assert.deepEqual(await sync.view(shelf, { storeId: 's1' }), [{ id: 'beans', qty: 3 }])
+  assert.equal(await sync.view(shelf, { storeId: 's2' }), undefined)
+  await assert.rejects(sync.remember(shelf, JSON.parse('{"storeId":7}'), []), /shelf: invalid params/)
+  await assert.rejects(sync.remember(shelf, { storeId: 's1' }, JSON.parse('[{"id":"beans"}]')), /shelf: the server's answer doesn't match rows/)
 })
 
 function exactApp(t: TestContext, changes = '') {

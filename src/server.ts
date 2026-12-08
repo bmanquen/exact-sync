@@ -119,7 +119,7 @@ async function applyOne(
       const checked: StandardSchemaV1.Result<unknown> = await def.payload['~standard'].validate(value)
       if (checked.issues) throw new Refusal(`invalid payload: ${checked.issues.map((i) => i.message).join('; ')}`)
 
-      await def.apply(withSchemas(tx), checked.value, { user })
+      await def.apply(withSchemas(tx), checked.value, { user, id })
       await record(tx, null)
       return { id, ok: true }
     })

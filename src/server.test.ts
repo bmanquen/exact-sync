@@ -131,6 +131,14 @@ test('two users on one clientId keep separate counts', async () => {
   assert.equal(qty('a'), 4)
 })
 
+test('apply gets the change ID', async () => {
+  const { db } = await setup()
+  const seen: string[] = []
+  const log = defineChange('log', 1, { payload: anything<{}>(), apply: (_tx, _c, { id }) => void seen.push(id) })
+  await applyChanges({ v: 1, clientId: 'c1', changes: [{ id: 'x', seq: 1, userId: 'u1', kind: 'log@1', payload: {} }] }, { db, kinds: [log], user: 'u1' })
+  assert.deepEqual(seen, ['x'])
+})
+
 test('a new change ID with a used seq is refused, not applied', async () => {
   const { send, qty } = await setup()
   await send([ch('x', 1)])
