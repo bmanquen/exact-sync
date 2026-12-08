@@ -113,6 +113,7 @@ function explain(error: unknown) {
 // One queue per database file, shared by every client made for it: an open database locks its file (D6).
 const queues = new Map<string, Promise<unknown>>()
 const flushes = new Map<string, Promise<unknown>>()
+const tapsAwaiting = new Map<string, Result | undefined>()
 
 /** Cheap to make on every source call: it holds no connection, and clients on one file share a queue. */
 export function createSync({ storage, db: path, url, kinds, session, fetch: send = globalThis.fetch }: SyncOptions) {
@@ -257,6 +258,7 @@ export function createSync({ storage, db: path, url, kinds, session, fetch: send
           commands.push(fail(String(stuck[0]), Number(stuck[5]), error))
         }
         await use((db) => db.transaction(commands))
+        for (const r of done) if (tapsAwaiting.has(r.id)) tapsAwaiting.set(r.id, r)
         if (stuck || rows.length < BATCH) return answered
       }
     })
@@ -452,16 +454,22 @@ export function exactSync({
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
-      const answered = (await sync.flush()).find((r) => r.id === id)
-      return answered && !answered.ok ? { ok: false, error: answered.error } : { ok: true, error: '' }
+      tapsAwaiting.set(id, undefined)
+      try {
+        await sync.flush().catch(() => [])
+        const answered = tapsAwaiting.get(id)
+        return answered && !answered.ok ? { ok: false, error: answered.error } : { ok: true, error: '' }
+      } finally {
+        tapsAwaiting.delete(id)
+      }
     }
 
   const sources: Record<string, Source<readonly unknown[], unknown>> = {
     ...Object.fromEntries(Object.entries(queries).map(([name, query]) => [name, read(query)])),
     ...Object.fromEntries(Object.entries(changes).map(([name, def]) => [name, write(def)])),
     sync: async (_args, store, storage) => {
-      const [error = ''] = (await client(store, storage).flush({ now: true })).flatMap((r) => (r.ok ? [] : [r.error]))
-      return { ok: !error, error }
+      for (const r of await client(store, storage).flush({ now: true })) if (!r.ok) return { ok: false, error: r.error }
+      return { ok: true, error: '' }
     },
     waiting: (_args, store, storage) => client(store, storage).waiting(),
   }

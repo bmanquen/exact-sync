@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { createSync, exactSync, type Session, type Storage } from './client.ts'
-import { defineChange, defineQuery, on, refuse, type KindDef, type StandardSchemaV1 } from './index.ts'
+import { createSync, exactSync, type ExactSources, type Session, type Storage } from './client.ts'
+import { isObject } from './guards.ts'
+import { defineChange, defineQuery, on, refuse, type Fetch, type KindDef, type StandardSchemaV1 } from './index.ts'
 import { createTestSync } from './testing/index.ts'
 import { nodeStorage } from './testing/storage.ts'
 
@@ -372,19 +373,21 @@ test('after an app update, a change saved under the old version still shows, upg
   assert.equal(await make([v2]).view(reshaped, []), undefined, "a saved answer this build's rows reject counts as nothing saved")
 })
 
-const schema = <T>(ok: (v: any) => boolean): StandardSchemaV1<T> => ({
-  '~standard': { version: 1, vendor: 'test', validate: (v: any) => (ok(v) ? { value: v } : { issues: [{ message: 'invalid' }] }) },
+const schema = <T>(ok: (v: unknown) => v is T): StandardSchemaV1<T> => ({
+  '~standard': { version: 1, vendor: 'test', validate: (v: unknown) => (ok(v) ? { value: v } : { issues: [{ message: 'invalid' }] }) },
 })
+const shelfRow = (v: unknown): v is { id: string; qty: number } => isObject(v) && typeof v.id === 'string' && typeof v.qty === 'number'
 const shelf = defineQuery('shelf', {
-  params: schema<{ storeId: string }>((v) => typeof v?.storeId === 'string'),
+  params: schema((v): v is { storeId: string } => isObject(v) && typeof v.storeId === 'string'),
   get: ({ storeId }) => `/shelf?store=${storeId}`,
-  rows: schema<{ id: string; qty: number }[]>(Array.isArray),
+  rows: schema((v): v is { id: string; qty: number }[] => Array.isArray(v) && v.every(shelfRow)),
 })
 const take = defineChange('shelf.take', 1, {
-  payload: schema<{ itemId: string; n: number }>((v) => Number.isInteger(v?.n)),
+  payload: schema((v): v is { itemId: string; n: number } => isObject(v) && typeof v.itemId === 'string' && Number.isInteger(v.n)),
   optimistic: (c) => [on(shelf, { storeId: 's1' }, (rows) => rows.map((r) => (r.id === c.itemId ? { ...r, qty: r.qty - c.n } : r)))],
   apply: async (tx, c) => {
-    const row = await tx.get('SELECT qty FROM shelf WHERE id = ?', [c.itemId], schema<{ qty: number }>((v) => typeof v?.qty === 'number'))
+    if (c.itemId === 'gone') throw refuse('')
+    const row = await tx.get('SELECT qty FROM shelf WHERE id = ?', [c.itemId], schema((v): v is { qty: number } => isObject(v) && typeof v.qty === 'number'))
     if (!row || row.qty < c.n) throw refuse(`Only ${row?.qty ?? 0} left.`)
     await tx.run('UPDATE shelf SET qty = qty - ? WHERE id = ?', [c.n, c.itemId])
   },
@@ -405,7 +408,7 @@ function exactApp(t: TestContext, changes = '') {
   const storage = nodeStorage(dir)
   const secrets = new Map([['token', 'alex']])
   const store = { get: (name: string) => secrets.get(name) ?? null }
-  const launch = () =>
+  const launch = (fetch: Fetch = (url, init) => s.fetch(url, init)) =>
     exactSync({
       url: 'http://exact-sync.test',
       session: (store) => {
@@ -414,7 +417,7 @@ function exactApp(t: TestContext, changes = '') {
       },
       queries: { shelf },
       changes: { take },
-      fetch: (url, init) => s.fetch(url, init),
+      fetch,
     }).sources
   const qty = (id: string) => Number(s.server.db.prepare('SELECT qty FROM shelf WHERE id = ?').get(id)?.qty)
   return { s, store, storage, launch, qty, secrets }
@@ -466,6 +469,20 @@ test("exactSync: waiting() reports a stuck line's error and stuckSince in Unix m
   assert.ok(waiting.stuckSince !== null && waiting.stuckSince >= before && waiting.stuckSince <= Date.now())
 })
 
+test('exactSync: a saved tap replies ok even when its send fails in a way flush does not handle', async (t) => {
+  const { store, storage } = exactApp(t)
+  const { sources } = exactSync({
+    url: 'http://x.test',
+    session: () => ({ user: 'alex', headers: {} }),
+    queries: {},
+    changes: { take },
+    db: 'app:/data/broken.db',
+    fetch: async () => Promise.reject(new TypeError('Failed to fetch')),
+  })
+  assert.deepEqual(await sources.take([{ itemId: 'beans', n: 1 }], store, storage), { ok: true, error: '' })
+  assert.equal((await sources.waiting([], store, storage)).count, 1)
+})
+
 test('exactSync: a bad payload or no sign-in replies with the reason and saves nothing', async (t) => {
   const { store, storage, launch, secrets } = exactApp(t)
   const app = launch()
@@ -487,6 +504,39 @@ test('exactSync: answer() routes by name, and sync, waiting and duplicate names 
   assert.throws(() => exactSync({ ...options, queries: { sync: shelf }, changes: {} }), /"sync" is the library's own source/)
   assert.throws(() => exactSync({ ...options, queries: {}, changes: { waiting: take } }), /"waiting" is the library's own source/)
   assert.throws(() => exactSync({ ...options, queries: { shelf }, changes: { shelf: take } }), /"shelf" names both a query and a change/)
-  // @ts-expect-error a query's params are typed from its schema
-  assert.ok(exactSync({ ...options, queries: { shelf }, changes: {} }).sources.shelf([{ store: 1 }], store, storage).catch(() => {}))
+})
+
+type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false
+type ShelfSources = ExactSources<{ shelf: typeof shelf }, { take: typeof take }>
+export const sourceTypes: [
+  Same<Parameters<ShelfSources['shelf']>[0], readonly [{ storeId: string }]>,
+  Same<Awaited<ReturnType<ShelfSources['shelf']>>, { id: string; qty: number }[]>,
+  Same<Parameters<ShelfSources['take']>[0], readonly [{ itemId: string; n: number }]>,
+  Same<Awaited<ReturnType<ShelfSources['waiting']>>, { count: number; error: string | null; stuckSince: number | null }>,
+] = [true, true, true, true]
+
+test("exactSync: two taps sent together each get their own refusal", async (t) => {
+  const { store, storage, launch } = exactApp(t)
+  const replies = await Promise.all([launch().take([{ itemId: 'milk', n: 1 }], store, storage), launch().take([{ itemId: 'milk', n: 2 }], store, storage)])
+  assert.deepEqual(replies, [{ ok: false, error: 'Only 0 left.' }, { ok: false, error: 'Only 0 left.' }])
+})
+
+test("exactSync: a tap refused in one batch keeps its refusal when a later batch's send fails", async (t) => {
+  const { s, store, storage, launch } = exactApp(t)
+  s.network.off()
+  for (let i = 0; i < 99; i++) await launch().take([{ itemId: 'beans', n: 0 }], store, storage)
+  s.network.on()
+  let sends = 0
+  const second: Fetch = (url, init) => (++sends === 2 ? Promise.reject(new TypeError('Failed to fetch')) : s.fetch(url, init))
+  const [refused, after] = await Promise.all([launch(second).take([{ itemId: 'milk', n: 1 }], store, storage), launch(second).take([{ itemId: 'beans', n: 0 }], store, storage)])
+  assert.deepEqual(refused, { ok: false, error: 'Only 0 left.' })
+  assert.deepEqual(after, { ok: true, error: '' })
+})
+
+test('exactSync: sync() reports a refusal with an empty reason as a refusal', async (t) => {
+  const { s, store, storage, launch } = exactApp(t)
+  s.network.off()
+  await launch().take([{ itemId: 'gone', n: 1 }], store, storage)
+  s.network.on()
+  assert.deepEqual(await launch().sync([], store, storage), { ok: false, error: '' })
 })
