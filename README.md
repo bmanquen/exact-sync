@@ -98,9 +98,10 @@ to your web app's origin, or a list of them.
 
 ### 3. Write the app's sources
 
-`exactSync` writes one source per query and per change, plus `sync()` and `waiting()`. Spread
-them into the generated `Sources`, so a Contract that doesn't match fails `tsc`. Exact reads
-`grants` only from a literal in `app.ts`: it needs the server and the library's database.
+`exactSync` writes one source per query and per change, plus `sync()`, `waiting()` and
+`wipe()`. Spread them into the generated `Sources`, so a Contract that doesn't match fails `tsc`.
+Exact reads `grants` only from a literal in `app.ts`: it needs the server and the library's
+database.
 
 ```ts
 // app.ts
@@ -124,14 +125,15 @@ export const answer: Answer = (source, args, store, storage, native) => sources[
 
 `session` gets Exact's `store`, so a real app reads its sign-in there
 (`const token = store.get('token')`) and returns `null` when signed out. Each change remembers
-its user and is sent only while that user is signed in. To clear the device on sign-out, call
-`wipe()` (below) from the source that signs out.
+its user and is sent only while that user is signed in. On sign-out, the Contract calls `wipe()`
+beside the app's own sign-out: it drops the waiting changes and saved answers and replies
+`{ ok, error }`.
 
 ### 4. Use them in the Contract
 
-A query is a resource, a change is a mutation that refreshes the query, and a task calls `sync()`
-when the device comes back online. Contract has no object literals, so the params and payload are
-shapes built by name.
+A query is a resource, a change is a mutation that refreshes the query, a task calls `sync()`
+when the device comes back online, and signing out calls `wipe()`. Contract has no object
+literals, so the params and payload are shapes built by name.
 
 ```text
 // app.contract
@@ -167,6 +169,7 @@ component MyApp
   resource line = waiting() as shape Waiting
   mutation tapped as shape Reply refreshes list, line
   mutation synced as shape Reply refreshes list, line
+  mutation wiped as shape Reply refreshes list, line
 
   task resync when page.onLine
     after(1, resync)
@@ -175,6 +178,8 @@ component MyApp
     send tapped = tap(Tap(listId="home", id=id))
   action resync
     send synced = sync()
+  action signOut
+    send wiped = wipe()
 
   view
     main testId="root" navigationKey=`${top(nav).id}` width="100%" height="100%"
@@ -183,6 +188,8 @@ component MyApp
           button press=add(c.id) testId=`tap-${c.id}`
             text `${c.id}: ${c.n}` testId=`count-${c.id}`
         text `${line.count} waiting` testId="waiting"
+        button press=signOut testId="sign-out"
+          text "Sign out"
 ```
 
 Run `bun exact.mjs contract types app.contract -o app.contract.d.ts`, then `bun exact.mjs web`.
@@ -282,11 +289,12 @@ Client (`exact-sync/client`), called from the app's sources:
   answer with waiting changes on top), and each change a mutation source (`adjust(payload)` →
   `{ ok, error }`: it saves the change and tries to send it, so a refusal is that tap's reply,
   and offline it replies ok and the change waits). It adds `sync()`, which sends now and skips the
-  backoff wait, and `waiting()`. `session: (store) => ({ user, headers }) | null` reads the
-  sign-in from Exact's store, and each call brings its own `storage`. The app spreads
-  `sources` into its generated `Sources`, so a Contract shape that doesn't match fails `tsc`, and
-  writes its own literal `grants` (`net.fetch <url>`, `sqlite.open app:/data/sync.db`), since
-  Exact reads them only from constants in `app.ts`.
+  backoff wait, `waiting()`, and `wipe()` for sign-out.
+  `session: (store) => ({ user, headers }) | null` reads the sign-in from Exact's store, and each
+  call brings its own `storage`. The app spreads `sources` into its generated `Sources`, so a
+  Contract shape that doesn't match fails `tsc`, and writes its own literal `grants`
+  (`net.fetch <url>`, `sqlite.open app:/data/sync.db`), since Exact reads them only from
+  constants in `app.ts`.
 - `createSync({ storage, db, url, kinds, session })`, made on each source call with that call's
   `storage` and `session: () => ({ user, headers }) | null`, then `enqueue`, `flush`, `pending`,
   `waiting`, `load`, `view` and `wipe`. `waiting()` is the signed-in user's line as
