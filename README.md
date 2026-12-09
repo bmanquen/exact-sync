@@ -290,7 +290,8 @@ Client (`exact-sync/client`), called from the app's sources:
   answer with waiting changes on top), and each change a mutation source (`adjust(payload)` →
   `{ ok, error }`: it saves the change and tries to send it, so a refusal is that tap's reply,
   and offline it replies ok and the change waits). It adds `sync()`, which sends now and skips the
-  backoff wait, `waiting()`, and `wipe()` for sign-out.
+  backoff wait, `waiting()`, and `wipe()` for sign-out. It throws at setup if a key in `queries`
+  or `changes` is one of those three names, or if a query and a change share a key.
   `session: (store) => ({ user, headers }) | null` reads the sign-in from Exact's store, and each
   call brings its own `storage`. The app spreads `sources` into its generated `Sources`, so a
   Contract shape that doesn't match fails `tsc`, and writes its own literal `grants`
