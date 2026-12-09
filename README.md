@@ -99,9 +99,10 @@ to your web app's origin, or a list of them.
 ### 3. Write the app's sources
 
 `exactSync` writes one source per query and per change, plus `sync()`, `waiting()` and
-`wipe()`. Spread them into the generated `Sources`, so a Contract that doesn't match fails `tsc`.
-Exact reads `grants` only from a literal in `app.ts`: it needs the server and the library's
-database.
+`wipe()`. Those three names are taken, so `exactSync` throws at setup if a query or change uses
+one. Spread the sources into the generated `Sources`, so a Contract that doesn't match fails
+`tsc`. Exact reads `grants` only from a literal in `app.ts`: it needs the server and the
+library's database.
 
 ```ts
 // app.ts
