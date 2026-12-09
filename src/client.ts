@@ -426,7 +426,11 @@ export type ExactSources<Queries, Changes> = {
 } & {
   sync: Source<readonly [], Reply>
   waiting: Source<readonly [], Awaited<ReturnType<SyncClient['waiting']>>>
+  /** Sign-out: clears what waits on the device and the saved answers (D13). */
+  wipe: Source<readonly [], Reply>
 }
+
+const failed = (error: unknown): Reply => ({ ok: false, error: error instanceof Error ? error.message : String(error) })
 
 type Answerer = (source: string, args: readonly unknown[], store: Store, storage: Storage) => Promise<unknown>
 
@@ -443,7 +447,7 @@ export function exactSync({
 }: ExactSyncOptions<Record<string, Query<unknown, unknown>>, Record<string, KindDef>>): { sources: object; answer: Answerer } {
   const names = [...Object.keys(queries), ...Object.keys(changes)]
   for (const name of names) {
-    if (name === 'sync' || name === 'waiting') throw new Error(`exactSync: "${name}" is the library's own source; give that query or change another name`)
+    if (name === 'sync' || name === 'waiting' || name === 'wipe') throw new Error(`exactSync: "${name}" is the library's own source; give that query or change another name`)
     if (names.indexOf(name) !== names.lastIndexOf(name)) throw new Error(`exactSync: "${name}" names both a query and a change; give one another name`)
   }
   const kinds = Object.values(changes)
@@ -462,7 +466,7 @@ export function exactSync({
       try {
         id = await sync.enqueue({ kind: `${def.kind}@${def.version}`, payload })
       } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+        return failed(error)
       }
       tapsAwaiting.set(id, undefined)
       try {
@@ -482,6 +486,10 @@ export function exactSync({
       return { ok: true, error: '' }
     },
     waiting: (_args, store, storage) => client(store, storage).waiting(),
+    wipe: (_args, store, storage) =>
+      client(store, storage)
+        .wipe()
+        .then((): Reply => ({ ok: true, error: '' }), failed),
   }
 
   return {

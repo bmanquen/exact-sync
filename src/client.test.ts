@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
-import { createSync, exactSync, type ExactSources, type Session, type Storage } from './client.ts'
+import { createSync, exactSync, type ExactSources, type Reply, type Session, type Storage } from './client.ts'
 import { isObject } from './guards.ts'
 import { defineChange, defineQuery, on, refuse, type Fetch, type KindDef, type StandardSchemaV1 } from './index.ts'
 import { createTestSync } from './testing/index.ts'
@@ -506,6 +506,38 @@ test('exactSync: a saved tap replies ok even when its send fails in a way flush 
   assert.equal((await sources.waiting([], store, storage)).count, 1)
 })
 
+test('exactSync: wipe() on sign-out drops waiting changes and saved answers, and the next change starts a new clientId at seq 1', async (t) => {
+  const { s, store, storage, launch, qty } = exactApp(t)
+  const sent: { clientId: unknown; seq: unknown }[] = []
+  const app = launch(async (url, init) => {
+    const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : null
+    if (isObject(body) && Array.isArray(body.changes))
+      for (const c of body.changes) sent.push({ clientId: body.clientId, seq: isObject(c) ? c.seq : undefined })
+    return s.fetch(url, init)
+  })
+  assert.deepEqual(await app.take([{ itemId: 'beans', n: 1 }], store, storage), { ok: true, error: '' })
+  await app.shelf([{ storeId: 's1' }], store, storage)
+  s.network.off()
+  await app.take([{ itemId: 'beans', n: 1 }], store, storage)
+  assert.equal((await app.waiting([], store, storage)).count, 1)
+
+  assert.deepEqual(await app.wipe([], store, storage), { ok: true, error: '' })
+  assert.deepEqual(await app.waiting([], store, storage), { count: 0, error: null, stuckSince: null })
+  await assert.rejects(app.shelf([{ storeId: 's1' }], store, storage), /Network unreachable/)
+
+  s.network.on()
+  assert.deepEqual(await app.take([{ itemId: 'beans', n: 1 }], store, storage), { ok: true, error: '' })
+  assert.equal(qty('beans'), 0)
+  const [first, last] = [sent[0], sent[sent.length - 1]]
+  assert.deepEqual(sent.map((c) => c.seq), [1, 2, 1])
+  assert.notEqual(last.clientId, first.clientId)
+
+  const none: Storage = { sqlite: { open: async () => Promise.reject(Object.assign(new Error('nope'), { code: 'agent' })) } }
+  const failed = await app.wipe([], store, none)
+  assert.equal(failed.ok, false)
+  assert.match(failed.error, /no device database here/)
+})
+
 test('exactSync: a bad payload or no sign-in replies with the reason and saves nothing', async (t) => {
   const { store, storage, launch, secrets } = exactApp(t)
   const app = launch()
@@ -518,7 +550,7 @@ test('exactSync: a bad payload or no sign-in replies with the reason and saves n
   assert.equal((await app.waiting([], store, storage)).count, 0)
 })
 
-test('exactSync: answer() routes by name, and sync, waiting and duplicate names throw', async (t) => {
+test('exactSync: answer() routes by name, and sync, waiting, wipe and duplicate names throw', async (t) => {
   const { store, storage } = exactApp(t)
   const options = { url: 'http://x.test', session: () => null, db: 'app:/data/names.db' }
   const { answer } = exactSync({ ...options, queries: { shelf }, changes: { take } })
@@ -526,6 +558,7 @@ test('exactSync: answer() routes by name, and sync, waiting and duplicate names 
   await assert.rejects(answer('nope', [], store, storage), /no source named "nope"/)
   assert.throws(() => exactSync({ ...options, queries: { sync: shelf }, changes: {} }), /"sync" is the library's own source/)
   assert.throws(() => exactSync({ ...options, queries: {}, changes: { waiting: take } }), /"waiting" is the library's own source/)
+  assert.throws(() => exactSync({ ...options, queries: { wipe: shelf }, changes: {} }), /"wipe" is the library's own source/)
   assert.throws(() => exactSync({ ...options, queries: { shelf }, changes: { shelf: take } }), /"shelf" names both a query and a change/)
 })
 
@@ -536,7 +569,8 @@ export const sourceTypes: [
   Same<Awaited<ReturnType<ShelfSources['shelf']>>, { id: string; qty: number }[]>,
   Same<Parameters<ShelfSources['take']>[0], readonly [{ itemId: string; n: number }]>,
   Same<Awaited<ReturnType<ShelfSources['waiting']>>, { count: number; error: string | null; stuckSince: number | null }>,
-] = [true, true, true, true]
+  Same<Awaited<ReturnType<ShelfSources['wipe']>>, Reply>,
+] = [true, true, true, true, true]
 
 test("exactSync: two taps sent together each get their own refusal", async (t) => {
   const { store, storage, launch } = exactApp(t)
